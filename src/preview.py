@@ -24,6 +24,10 @@ _HTML_PAGE = b"""<!DOCTYPE html>
 """
 
 
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
 class LivePreviewServer:
     """Serves latest rendered frames over HTTP MJPEG on a background thread."""
 
@@ -86,7 +90,18 @@ class LivePreviewServer:
             def log_message(self, format: str, *args) -> None:
                 pass  # Suppress noisy HTTP access logs
 
-        self._server = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+        for candidate_port in range(self.port, self.port + 10):
+            try:
+                self._server = _ReusableThreadingHTTPServer(("0.0.0.0", candidate_port), Handler)
+                self.port = candidate_port
+                break
+            except OSError:
+                continue
+
+        if self._server is None:
+            print(f"[Preview] Warning: Could not bind ports {self.port}-{self.port + 9}; preview disabled.")
+            return
+
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         print(f"[Preview] Live MJPEG preview running on port {self.port} (http://localhost:{self.port})")

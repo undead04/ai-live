@@ -8,15 +8,15 @@ import re
 from typing import List, Optional
 from PIL import Image
 
-VALID_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "A", "B", "START", "SELECT"}
+VALID_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "A", "B", "L", "R", "START", "SELECT"}
 
 SYSTEM_PROMPT = """Bạn là một AI VTuber đang livestream chơi game Pokémon trên YouTube.
 Nhiệm vụ của bạn:
 1. Quan sát ảnh màn hình game hiện tại và ghi chú mục tiêu của bản thân.
 2. Viết suy nghĩ nội tâm bằng tiếng Việt thật tự nhiên, hài hước, lôi cuốn (tối đa 2 câu ngắn) để hiển thị cho khán giả đọc.
-3. Chọn 1 đến 5 nút bấm GameBoy tiếp theo để tiến triển trong game.
+3. Chọn 1 đến 5 nút bấm GBA/GameBoy tiếp theo để tiến triển trong game.
 
-Các nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, START, SELECT.
+Các nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, L, R, START, SELECT.
 Quy tắc an toàn: Tuyệt đối chỉ nói về game, không nhắc nội dung nhạy cảm hay xúc phạm.
 
 Trả về DUY NHẤT một JSON hợp lệ theo mẫu sau (không thêm giải thích ngoài JSON):

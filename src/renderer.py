@@ -80,9 +80,16 @@ class StreamRenderer:
         canvas = Image.new("RGB", (self.width, self.height), (15, 18, 28))
         draw = ImageDraw.Draw(canvas)
 
-        # Left side: GameBoy screen scaled 4x (160x144 -> 640x576)
-        game_x, game_y = 32, 72
-        game_w, game_h = 640, 576
+        # Left side: Fit GameBoy (160x144) or GBA (240x160) cleanly inside 640x576 box
+        box_x, box_y = 32, 72
+        box_w, box_h = 640, 576
+        src_w, src_h = game_frame.size
+        scale = min(box_w / max(1, src_w), box_h / max(1, src_h))
+        game_w = int(src_w * scale)
+        game_h = int(src_h * scale)
+        game_x = box_x + (box_w - game_w) // 2
+        game_y = box_y + (box_h - game_h) // 2
+
         draw.rounded_rectangle(
             [game_x - 6, game_y - 6, game_x + game_w + 6, game_y + game_h + 6],
             radius=12,

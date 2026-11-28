@@ -19,7 +19,10 @@ class StreamConfig:
     stream_key: str = os.getenv("YOUTUBE_STREAM_KEY", "")
 
     # Paths (override via env vars for Google Drive persistence on Colab)
-    rom_path: str = os.getenv("GAME_ROM_PATH", "roms/pokemon_red.gb")
+    rom_path: str = os.getenv("GAME_ROM_PATH", "roms/pokemon_emerald.gba")
+    gba_core_path: str = os.getenv(
+        "GBA_CORE_PATH", "/usr/lib/x86_64-linux-gnu/libretro/mgba_libretro.so"
+    )
     save_state_path: str = os.getenv("SAVE_STATE_PATH", "saves/latest.state")
     memory_path: str = os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json")
     dry_run_output: str = os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4")

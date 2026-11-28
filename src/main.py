@@ -1,4 +1,4 @@
-"""Main loop connecting PyBoy, async Vision-LLM Agent, Renderer, and FFmpegStreamer."""
+"""Main loop connecting Emulator (.gba/.gb/.gbc), async Vision-LLM Agent, Renderer, and FFmpegStreamer."""
 
 import argparse
 from collections import deque
@@ -7,12 +7,11 @@ import os
 import threading
 import time
 from typing import Deque, Optional
-import numpy as np
 from PIL import Image
-from pyboy import PyBoy
 
 from src.agent import AgentDecision, AgentMemory, BaseGameAgent, MockAIAgent, QwenVLGameAgent
 from src.config import StreamConfig
+from src.emulator import BaseEmulator, create_emulator
 from src.renderer import StreamRenderer
 from src.streamer import FFmpegStreamer
 
@@ -23,10 +22,9 @@ def _ensure_parent_dir(file_path: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
 
-def _load_persistence(pyboy: PyBoy, agent: BaseGameAgent, config: StreamConfig) -> None:
+def _load_persistence(emu: BaseEmulator, agent: BaseGameAgent, config: StreamConfig) -> None:
     if os.path.exists(config.save_state_path):
-        with open(config.save_state_path, "rb") as f:
-            pyboy.load_state(f)
+        emu.load_state(config.save_state_path)
         print(f"[Persistence] Loaded game state from {config.save_state_path}")
 
     if os.path.exists(config.memory_path):
@@ -35,24 +33,13 @@ def _load_persistence(pyboy: PyBoy, agent: BaseGameAgent, config: StreamConfig) 
         print(f"[Persistence] Loaded AI memory from {config.memory_path}")
 
 
-def _save_persistence(pyboy: PyBoy, agent: BaseGameAgent, config: StreamConfig) -> None:
+def _save_persistence(emu: BaseEmulator, agent: BaseGameAgent, config: StreamConfig) -> None:
     _ensure_parent_dir(config.save_state_path)
     _ensure_parent_dir(config.memory_path)
-    with open(config.save_state_path, "wb") as f:
-        pyboy.save_state(f)
+    emu.save_state(config.save_state_path)
     with open(config.memory_path, "w", encoding="utf-8") as f:
         json.dump(agent.memory.to_dict(), f, ensure_ascii=False, indent=2)
     print(f"[Persistence] Auto-saved state & memory at {time.strftime('%H:%M:%S')}")
-
-
-def _read_pyboy_audio(pyboy: PyBoy) -> Optional[np.ndarray]:
-    try:
-        sound = getattr(pyboy, "sound", None)
-        if sound is not None and hasattr(sound, "ndarray"):
-            return sound.ndarray
-    except Exception:
-        pass
-    return None
 
 
 def run(max_seconds: Optional[int] = None) -> None:
@@ -60,19 +47,18 @@ def run(max_seconds: Optional[int] = None) -> None:
     if not os.path.exists(config.rom_path):
         raise FileNotFoundError(
             f"ROM file not found at '{config.rom_path}'. "
-            "Place your legal .gb ROM there or set GAME_ROM_PATH."
+            "Place your legal .gba/.gb/.gbc ROM there or set GAME_ROM_PATH."
         )
 
-    print(f"[Init] Starting PyBoy with ROM: {config.rom_path}")
-    pyboy = PyBoy(config.rom_path, window="null", sound_emulated=True)
-    pyboy.set_emulation_speed(0)  # Uncapped; we pace to 30fps ourselves
+    print(f"[Init] Starting emulator with ROM: {config.rom_path}")
+    emu = create_emulator(config.rom_path, gba_core_path=config.gba_core_path)
 
     agent: BaseGameAgent = (
         MockAIAgent(config.anti_stuck_threshold, config.max_history_items)
         if config.use_mock_ai
         else QwenVLGameAgent(config.model_id, config.anti_stuck_threshold, config.max_history_items)
     )
-    _load_persistence(pyboy, agent, config)
+    _load_persistence(emu, agent, config)
 
     renderer = StreamRenderer(config.width, config.height)
     renderer.set_thought("Xin chào mọi người! Hôm nay mình sẽ tự chơi Pokémon nha!")
@@ -120,27 +106,27 @@ def run(max_seconds: Optional[int] = None) -> None:
                     latest_decision = None
                 currently_thinking = is_thinking
 
-            # Handle GameBoy button press/release timing
+            # Handle button press/release timing
             if active_button is not None:
                 button_timer -= 1
                 if button_timer <= 0:
-                    pyboy.button_release(active_button.lower())
+                    emu.release(active_button)
                     active_button = None
                     button_timer = config.action_gap_frames
             elif button_timer > 0:
                 button_timer -= 1
             elif action_queue:
                 next_btn = action_queue.popleft()
-                pyboy.button_press(next_btn.lower())
+                emu.press(next_btn)
                 active_button = next_btn
                 button_timer = config.action_hold_frames
                 recent_actions.append(next_btn)
                 recent_actions = recent_actions[-10:]
 
-            # Advance emulator 2 frames per 30fps tick (GameBoy runs at ~60fps)
-            pyboy.tick(2, True)
-            game_img = pyboy.screen.image.copy()
-            audio_pcm = _read_pyboy_audio(pyboy)
+            # Advance emulator 2 frames per 30fps tick (~60fps native console rate)
+            emu.tick(2)
+            game_img = emu.get_frame()
+            audio_pcm = emu.get_audio()
 
             # Trigger async AI thinking periodically when queue is empty
             if (
@@ -163,7 +149,7 @@ def run(max_seconds: Optional[int] = None) -> None:
             streamer.write_frame(rgb_bytes, audio_pcm)
 
             if (loop_start - last_save_time) >= config.auto_save_interval_sec:
-                _save_persistence(pyboy, agent, config)
+                _save_persistence(emu, agent, config)
                 last_save_time = loop_start
 
             frame_count += 1
@@ -173,9 +159,9 @@ def run(max_seconds: Optional[int] = None) -> None:
     except KeyboardInterrupt:
         print("[Stream] Interrupted by user.")
     finally:
-        _save_persistence(pyboy, agent, config)
+        _save_persistence(emu, agent, config)
         streamer.stop()
-        pyboy.stop()
+        emu.close()
         print("[Stream] Stopped cleanly.")
 
 

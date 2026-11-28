@@ -1,6 +1,6 @@
 # AI Live — AI Chơi Game & Phát YouTube Live 100% trên Google Colab Pro
 
-Dự án MVP cho phép AI tự chơi game GameBoy (`PyBoy`), tự suy nghĩ bằng Vision-LLM (`Qwen2.5-VL-7B`), hiển thị suy nghĩ bằng chữ tiếng Việt (hiệu ứng gõ chữ RPG), kèm âm thanh game và bắn thẳng RTMP lên **YouTube Live** thông qua `FFmpeg`.
+Dự án MVP cho phép AI tự chơi game GBA/GameBoy (`mGBA Libretro` cho `.gba` và `PyBoy` cho `.gb`/`.gbc`), tự suy nghĩ bằng Vision-LLM (`Qwen2.5-VL-7B`), hiển thị suy nghĩ bằng chữ tiếng Việt (hiệu ứng gõ chữ RPG), kèm âm thanh game và bắn thẳng RTMP lên **YouTube Live** thông qua `FFmpeg`.
 
 Laptop của bạn **không cần mở OBS hay chạy game**, hoàn toàn rảnh để làm việc khác.
 
@@ -16,6 +16,6 @@ Laptop của bạn **không cần mở OBS hay chạy game**, hoàn toàn rảnh
 1. Upload toàn bộ thư mục này lên Google Colab (hoặc push lên GitHub rồi `git clone` trong Colab).
 2. Mở [colab_launcher.ipynb](colab_launcher.ipynb), chọn Runtime **GPU (T4 hoặc L4)**.
 3. Chạy Cell 1 & Cell 2 để cài đặt thư viện và mount Google Drive.
-4. Copy file ROM `.gb` hợp pháp của bạn vào thư mục `MyDrive/ai-live/roms/pokemon_red.gb`.
+4. Copy file ROM `.gba` (hoặc `.gb`/`.gbc`) hợp pháp của bạn vào thư mục `MyDrive/ai-live/roms/pokemon_emerald.gba`.
 5. Vào **YouTube Studio -> Phát trực tiếp (Go Live)** để lấy **Stream Key**.
 6. Chạy Cell 3, dán Stream Key vào ô nhập (ẩn) và xem AI tự chơi trực tiếp trên kênh YouTube của bạn!

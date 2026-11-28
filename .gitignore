@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+roms/
+saves/
+*.gb
+*.gbc
+*.gba
+*.state
+*.mp4
+.ipynb_checkpoints/

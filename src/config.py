@@ -40,6 +40,10 @@ class StreamConfig:
     # Stream mode: "rtmp" for YouTube Live, "dry_run" for local MP4 test
     mode: str = os.getenv("STREAM_MODE", "dry_run")
 
+    # Live MJPEG preview server (viewable in Colab iframe / browser)
+    enable_preview: bool = os.getenv("ENABLE_PREVIEW", "1") == "1"
+    preview_port: int = int(os.getenv("PREVIEW_PORT", "8080"))
+
     @property
     def rtmp_url(self) -> str:
         key = self.stream_key.strip()

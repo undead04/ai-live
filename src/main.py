@@ -12,6 +12,7 @@ from PIL import Image
 from src.agent import AgentDecision, AgentMemory, BaseGameAgent, MockAIAgent, QwenVLGameAgent
 from src.config import StreamConfig
 from src.emulator import BaseEmulator, create_emulator
+from src.preview import LivePreviewServer
 from src.renderer import StreamRenderer
 from src.streamer import FFmpegStreamer
 
@@ -62,6 +63,10 @@ def run(max_seconds: Optional[int] = None) -> None:
 
     renderer = StreamRenderer(config.width, config.height)
     renderer.set_thought("Xin chào mọi người! Hôm nay mình sẽ tự chơi Pokémon nha!")
+    preview: Optional[LivePreviewServer] = None
+    if config.enable_preview:
+        preview = LivePreviewServer(config.width, config.height, port=config.preview_port)
+        preview.start()
     streamer = FFmpegStreamer(config)
     streamer.start()
 
@@ -147,6 +152,8 @@ def run(max_seconds: Optional[int] = None) -> None:
                 is_stuck=is_stuck,
             )
             streamer.write_frame(rgb_bytes, audio_pcm)
+            if preview is not None and frame_count % 2 == 0:
+                preview.update_frame(rgb_bytes)
 
             if (loop_start - last_save_time) >= config.auto_save_interval_sec:
                 _save_persistence(emu, agent, config)
@@ -160,6 +167,8 @@ def run(max_seconds: Optional[int] = None) -> None:
         print("[Stream] Interrupted by user.")
     finally:
         _save_persistence(emu, agent, config)
+        if preview is not None:
+            preview.stop()
         streamer.stop()
         emu.close()
         print("[Stream] Stopped cleanly.")

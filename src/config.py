@@ -40,7 +40,7 @@ class StreamConfig:
     colab_api_url: str = field(default_factory=lambda: os.getenv("COLAB_API_URL", ""))
     vllm_api_url: str = field(default_factory=lambda: os.getenv("VLLM_API_URL", ""))
     vllm_smart_api_url: str = field(default_factory=lambda: os.getenv("VLLM_SMART_API_URL", ""))
-    model_id: str = field(default_factory=lambda: os.getenv("AI_MODEL_ID", "Qwen/Qwen3-VL-4B-Instruct-FP8"))
+    model_id: str = field(default_factory=lambda: os.getenv("AI_MODEL_ID", "Qwen/Qwen3.5-4B"))
     smart_model_id: str = field(default_factory=lambda: os.getenv("AI_SMART_MODEL_ID", "Qwen/Qwen3.5-4B"))
     max_vision_pixels: int = field(default_factory=lambda: int(os.getenv("MAX_VISION_PIXELS", str(320 * 288))))
     game_goal: str = field(

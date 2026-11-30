@@ -151,11 +151,14 @@ def run(max_seconds: Optional[int] = None) -> None:
     active_button: Optional[str] = None
     button_timer = 0
     thinking_lock = threading.Lock()
+    is_qwen35_default = "qwen3.5" in config.model_id.lower()
+    default_brain_label = "MOCK-AI" if config.use_mock_ai else ("QWEN3.5" if is_qwen35_default else "QWEN3-4B")
+    default_route_label = "THINKING-3.5" if is_qwen35_default else "THINKING-4B"
     is_thinking = False
     is_stuck = False
     is_fast_reflex = False
-    current_route_label = "THINKING-4B"
-    current_brain_label = "QWEN3-4B"
+    current_route_label = default_route_label
+    current_brain_label = default_brain_label
     latest_decision: Optional[AgentDecision] = None
 
     settle_counter = 0
@@ -236,7 +239,7 @@ def run(max_seconds: Optional[int] = None) -> None:
                         elif latest_decision.model_tier == "smart":
                             current_brain_label = "QWEN3.5"
                         else:
-                            current_brain_label = "MOCK-AI" if config.use_mock_ai else "QWEN3-4B"
+                            current_brain_label = default_brain_label
                         action_queue.extend(latest_decision.actions)
 
                     latest_decision = None
@@ -353,8 +356,8 @@ def run(max_seconds: Optional[int] = None) -> None:
                             current_route_label = "BATTLE-3.5"
                             current_brain_label = "QWEN3.5"
                         else:
-                            current_route_label = "THINKING-4B"
-                            current_brain_label = "MOCK-AI" if config.use_mock_ai else "QWEN3-4B"
+                            current_route_label = default_route_label
+                            current_brain_label = default_brain_label
                         with thinking_lock:
                             is_thinking = True
                             currently_thinking = True

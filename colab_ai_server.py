@@ -49,7 +49,7 @@ class DecideRequest(BaseModel):
 
 def _load_model_bg() -> None:
     global _agent, _load_error, _loading
-    model_id = os.getenv("AI_MODEL_ID", "Qwen/Qwen3-VL-4B-Instruct-FP8")
+    model_id = os.getenv("AI_MODEL_ID", "Qwen/Qwen3.5-4B")
     smart_model_id = os.getenv("AI_SMART_MODEL_ID", "Qwen/Qwen3.5-4B")
     vllm_url = os.getenv("VLLM_API_URL", "").strip()
     vllm_smart_url = os.getenv("VLLM_SMART_API_URL", "").strip()

@@ -1,0 +1,28 @@
+[project]
+name = "ai-live"
+version = "0.1.0"
+description = "AI plays GBA/GameBoy games and livestreams to YouTube Live with Colab Vision-LLM"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyboy>=2.4.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "requests>=2.31.0",
+    "imageio-ffmpeg>=0.5.1",
+]
+
+[project.optional-dependencies]
+colab = [
+    "torch>=2.2.0",
+    "transformers>=4.49.0",
+    "accelerate>=0.30.0",
+    "bitsandbytes>=0.43.0",
+    "qwen-vl-utils>=0.0.8",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "pydantic>=2.9.0",
+]
+
+[tool.uv]
+package = false

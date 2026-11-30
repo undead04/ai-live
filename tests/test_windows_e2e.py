@@ -1,0 +1,106 @@
+"""End-to-end Windows integration test: PyBoy + RemoteColabAgent (mock HTTP) + Renderer + Preview + FFmpeg MP4."""
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+import shutil
+import tempfile
+import threading
+
+from src.main import run
+
+# Official Nintendo GameBoy boot logo bytes (required by PyBoy header check)
+_NINTENDO_LOGO = bytes([
+    0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
+    0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E, 0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
+    0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+])
+
+
+def build_minimal_gb_rom(path: str) -> None:
+    """Create a valid 32KB GameBoy ROM that loops cleanly."""
+    rom = bytearray(32768)
+    # 0x0100: NOP; JR -2 (infinite loop)
+    rom[0x0100:0x0104] = bytes([0x00, 0x18, 0xFE, 0x00])
+    # 0x0104..0x0133: Nintendo logo
+    rom[0x0104:0x0134] = _NINTENDO_LOGO
+    # Title
+    rom[0x0134:0x013B] = b"AILIVE\x00"
+    # Header checksum at 0x014D: x = 0; for i in 0x0134..0x014C: x = (x - rom[i] - 1) & 0xFF
+    chk = 0
+    for i in range(0x0134, 0x014D):
+        chk = (chk - rom[i] - 1) & 0xFF
+    rom[0x014D] = chk
+    with open(path, "wb") as f:
+        f.write(rom)
+
+
+def start_mock_colab_server() -> tuple[HTTPServer, int]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            if self.path != "/decide":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            assert "image_b64" in body and len(body["image_b64"]) > 100
+            resp = {
+                "thought": "Test thành công trên Windows! Đang kết nối giả lập với Colab AI Server.",
+                "notes": "Kiểm tra hệ thống Windows + Colab API",
+                "actions": ["UP", "A", "RIGHT"],
+            }
+            data = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port
+
+
+def main() -> None:
+    tmp_dir = tempfile.mkdtemp(prefix="ai_live_test_")
+    srv, port = start_mock_colab_server()
+    try:
+        rom_path = os.path.join(tmp_dir, "test.gb")
+        build_minimal_gb_rom(rom_path)
+        mp4_path = os.path.join(tmp_dir, "preview.mp4")
+        state_path = os.path.join(tmp_dir, "latest.state")
+        mem_path = os.path.join(tmp_dir, "memory.json")
+
+        os.environ["GAME_ROM_PATH"] = rom_path
+        os.environ["DRY_RUN_OUTPUT"] = mp4_path
+        os.environ["SAVE_STATE_PATH"] = state_path
+        os.environ["AI_MEMORY_PATH"] = mem_path
+        os.environ["STREAM_MODE"] = "dry_run"
+        os.environ["USE_MOCK_AI"] = "0"
+        os.environ["COLAB_API_URL"] = f"http://127.0.0.1:{port}"
+        os.environ["ENABLE_PREVIEW"] = "1"
+        os.environ["PREVIEW_PORT"] = "18080"
+
+        run(max_seconds=4)
+
+        assert os.path.exists(mp4_path), "preview.mp4 was not created!"
+        mp4_size = os.path.getsize(mp4_path)
+        assert mp4_size > 10_000, f"preview.mp4 is too small ({mp4_size} bytes)"
+        assert os.path.exists(state_path), "latest.state was not created!"
+        assert os.path.exists(mem_path), "memory.json was not created!"
+
+        with open(mem_path, "r", encoding="utf-8") as f:
+            mem = json.load(f)
+        print(f"E2E PASS: mp4={mp4_size} bytes, notes='{mem['notes']}', actions={mem['history']}")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

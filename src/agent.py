@@ -1,11 +1,13 @@
 """Vision-LLM Game AI Agent with anti-stuck detection and JSON action parsing."""
 
+import base64
 from dataclasses import dataclass, field
 import hashlib
+import io
 import json
 import random
 import re
-from typing import List, Optional
+from typing import List
 from PIL import Image
 
 VALID_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "A", "B", "L", "R", "START", "SELECT"}
@@ -238,5 +240,61 @@ class QwenVLGameAgent(BaseGameAgent):
 
         decision = _parse_decision_json(raw_output, self.memory.notes)
         decision.is_stuck = is_stuck
+        self.record_decision(decision)
+        return decision
+
+
+class RemoteColabAgent(BaseGameAgent):
+    """Calls a remote Qwen2.5-VL FastAPI server running on Google Colab."""
+
+    def __init__(
+        self,
+        api_url: str,
+        anti_stuck_threshold: int = 3,
+        max_history: int = 8,
+        timeout: int = 25,
+    ) -> None:
+        super().__init__(anti_stuck_threshold=anti_stuck_threshold, max_history=max_history)
+        self.api_url = api_url.rstrip("/")
+        self.timeout = timeout
+
+    def decide(self, frame: Image.Image) -> AgentDecision:
+        import requests
+
+        is_stuck = self.update_stuck_state(frame)
+        buf = io.BytesIO()
+        frame.convert("RGB").save(buf, format="JPEG", quality=85)
+        img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        payload = {
+            "image_b64": img_b64,
+            "notes": self.memory.notes,
+            "history": self.memory.history[-self.max_history:],
+            "is_stuck": is_stuck,
+        }
+        try:
+            resp = requests.post(f"{self.api_url}/decide", json=payload, timeout=self.timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            actions = [
+                str(btn).strip().upper()
+                for btn in data.get("actions", ["A"])
+                if str(btn).strip().upper() in VALID_BUTTONS
+            ][:5] or ["A"]
+            decision = AgentDecision(
+                thought=str(data.get("thought") or "Đang suy nghĩ nước đi tiếp theo..."),
+                notes=str(data.get("notes") or self.memory.notes),
+                actions=actions,
+                is_stuck=is_stuck,
+            )
+        except Exception as exc:
+            print(f"[RemoteColabAgent] Request failed ({exc}), using fallback action.")
+            decision = AgentDecision(
+                thought="Mạng nối tới Colab hơi lag xíu, mình thử bấm A xem sao!",
+                notes=self.memory.notes,
+                actions=["A"],
+                is_stuck=is_stuck,
+            )
+
         self.record_decision(decision)
         return decision

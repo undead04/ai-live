@@ -9,7 +9,14 @@ import time
 from typing import Deque, Optional
 from PIL import Image
 
-from src.agent import AgentDecision, AgentMemory, BaseGameAgent, MockAIAgent, QwenVLGameAgent
+from src.agent import (
+    AgentDecision,
+    AgentMemory,
+    BaseGameAgent,
+    MockAIAgent,
+    QwenVLGameAgent,
+    RemoteColabAgent,
+)
 from src.config import StreamConfig
 from src.emulator import BaseEmulator, create_emulator
 from src.preview import LivePreviewServer
@@ -54,11 +61,15 @@ def run(max_seconds: Optional[int] = None) -> None:
     print(f"[Init] Starting emulator with ROM: {config.rom_path}")
     emu = create_emulator(config.rom_path, gba_core_path=config.gba_core_path)
 
-    agent: BaseGameAgent = (
-        MockAIAgent(config.anti_stuck_threshold, config.max_history_items)
-        if config.use_mock_ai
-        else QwenVLGameAgent(config.model_id, config.anti_stuck_threshold, config.max_history_items)
-    )
+    if config.use_mock_ai:
+        agent: BaseGameAgent = MockAIAgent(config.anti_stuck_threshold, config.max_history_items)
+    elif config.colab_api_url:
+        print(f"[Init] Using Remote Colab AI Server: {config.colab_api_url}")
+        agent = RemoteColabAgent(
+            config.colab_api_url, config.anti_stuck_threshold, config.max_history_items
+        )
+    else:
+        agent = QwenVLGameAgent(config.model_id, config.anti_stuck_threshold, config.max_history_items)
     _load_persistence(emu, agent, config)
 
     renderer = StreamRenderer(config.width, config.height)

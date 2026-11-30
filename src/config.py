@@ -1,7 +1,16 @@
 """Central configuration for the AI YouTube Livestreamer."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
+
+
+def _default_gba_core() -> str:
+    default = (
+        "cores/mgba_libretro.dll"
+        if os.name == "nt"
+        else "/usr/lib/x86_64-linux-gnu/libretro/mgba_libretro.so"
+    )
+    return os.getenv("GBA_CORE_PATH", default)
 
 
 @dataclass
@@ -16,20 +25,19 @@ class StreamConfig:
 
     # YouTube RTMP endpoint
     youtube_rtmp_base: str = "rtmp://a.rtmp.youtube.com/live2"
-    stream_key: str = os.getenv("YOUTUBE_STREAM_KEY", "")
+    stream_key: str = field(default_factory=lambda: os.getenv("YOUTUBE_STREAM_KEY", ""))
 
-    # Paths (override via env vars for Google Drive persistence on Colab)
-    rom_path: str = os.getenv("GAME_ROM_PATH", "roms/pokemon_emerald.gba")
-    gba_core_path: str = os.getenv(
-        "GBA_CORE_PATH", "/usr/lib/x86_64-linux-gnu/libretro/mgba_libretro.so"
-    )
-    save_state_path: str = os.getenv("SAVE_STATE_PATH", "saves/latest.state")
-    memory_path: str = os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json")
-    dry_run_output: str = os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4")
+    # Paths (override via env vars for Google Drive persistence or local Windows testing)
+    rom_path: str = field(default_factory=lambda: os.getenv("GAME_ROM_PATH", "roms/pokemon_emerald.gba"))
+    gba_core_path: str = field(default_factory=_default_gba_core)
+    save_state_path: str = field(default_factory=lambda: os.getenv("SAVE_STATE_PATH", "saves/latest.state"))
+    memory_path: str = field(default_factory=lambda: os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json"))
+    dry_run_output: str = field(default_factory=lambda: os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4"))
 
     # AI Agent settings
-    model_id: str = os.getenv("AI_MODEL_ID", "Qwen/Qwen2.5-VL-7B-Instruct")
-    use_mock_ai: bool = os.getenv("USE_MOCK_AI", "0") == "1"
+    colab_api_url: str = field(default_factory=lambda: os.getenv("COLAB_API_URL", ""))
+    model_id: str = field(default_factory=lambda: os.getenv("AI_MODEL_ID", "Qwen/Qwen2.5-VL-7B-Instruct"))
+    use_mock_ai: bool = field(default_factory=lambda: os.getenv("USE_MOCK_AI", "0") == "1")
     think_interval_frames: int = 90  # ~3 seconds at 30fps between AI decisions
     action_hold_frames: int = 8      # Hold each GameBoy button for ~0.26s
     action_gap_frames: int = 6       # Gap between button presses
@@ -38,11 +46,11 @@ class StreamConfig:
     max_history_items: int = 8
 
     # Stream mode: "rtmp" for YouTube Live, "dry_run" for local MP4 test
-    mode: str = os.getenv("STREAM_MODE", "dry_run")
+    mode: str = field(default_factory=lambda: os.getenv("STREAM_MODE", "dry_run"))
 
-    # Live MJPEG preview server (viewable in Colab iframe / browser)
-    enable_preview: bool = os.getenv("ENABLE_PREVIEW", "1") == "1"
-    preview_port: int = int(os.getenv("PREVIEW_PORT", "8080"))
+    # Live MJPEG preview server (viewable in browser at http://localhost:8080)
+    enable_preview: bool = field(default_factory=lambda: os.getenv("ENABLE_PREVIEW", "1") == "1")
+    preview_port: int = field(default_factory=lambda: int(os.getenv("PREVIEW_PORT", "8080")))
 
     @property
     def rtmp_url(self) -> str:

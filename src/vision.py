@@ -126,24 +126,35 @@ def classify_visual_delta(
 
 def detect_dialog_box_heuristic(frame: Image.Image) -> bool:
     """Conservative heuristic for classic GB/GBC/GBA bottom dialog boxes."""
+    rgb = np.asarray(frame.convert("RGB"), dtype=np.int16)
     gray = np.asarray(frame.convert("L"), dtype=np.uint8)
     h, w = gray.shape
     if h < 40 or w < 40:
         return False
 
-    strip_y0 = int(h * 0.70)
-    strip = gray[strip_y0:, :]
-    bright_frac = float(np.mean(strip >= 190))
-    dark_frac = float(np.mean(strip <= 95))
+    strip_y0 = int(h * 0.72)
+    strip_gray = gray[strip_y0:, :]
+    strip_rgb = rgb[strip_y0:, :, :]
 
-    # Top border of dialog box typically spans y = 64%..74% with a darker/high-contrast line
-    border_y0 = int(h * 0.64)
-    border_y1 = int(h * 0.75)
-    border_band = gray[border_y0:border_y1, int(w * 0.05) : int(w * 0.95)]
-    row_dark_frac = np.mean(border_band <= 110, axis=1)
-    has_top_border = bool(np.any(row_dark_frac >= 0.45))
+    # Dialog boxes have neutral/white/cream backgrounds (low RGB spread)
+    rgb_spread = np.max(strip_rgb, axis=-1) - np.min(strip_rgb, axis=-1)
+    low_sat_frac = float(np.mean(rgb_spread <= 26))
+    bright_frac = float(np.mean(strip_gray >= 195))
+    dark_frac = float(np.mean(strip_gray <= 95))
 
-    return bright_frac >= 0.42 and 0.02 <= dark_frac <= 0.38 and has_top_border
+    x0, x1 = int(w * 0.05), int(w * 0.95)
+    top_band = gray[int(h * 0.64) : int(h * 0.75), x0:x1]
+    bot_band = gray[int(h * 0.92) : h, x0:x1]
+    has_top_border = bool(np.any(np.mean(top_band <= 110, axis=1) >= 0.45))
+    has_bot_border = bool(np.any(np.mean(bot_band <= 110, axis=1) >= 0.45))
+
+    return (
+        low_sat_frac >= 0.62
+        and bright_frac >= 0.48
+        and 0.02 <= dark_frac <= 0.45
+        and has_top_border
+        and has_bot_border
+    )
 
 
 def analyze_open_directions(frame: Image.Image) -> Dict[str, List[str]]:

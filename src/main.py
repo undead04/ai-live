@@ -165,6 +165,7 @@ def run(max_seconds: Optional[int] = None) -> None:
     nav_steps_left = 0
     step_start_ram: Optional[GameStateSnapshot] = None
     step_dir: Optional[str] = None
+    last_ram_map_id = ""
 
     def think_worker(snapshot: Image.Image) -> None:
         nonlocal is_thinking, latest_decision
@@ -279,6 +280,8 @@ def run(max_seconds: Optional[int] = None) -> None:
                                 else:
                                     nav_mode = ""
                                     nav_steps_left = 0
+                        elif nav_mode:
+                            nav_mode = ""
                     step_start_ram = None
                     step_dir = None
             elif action_queue:
@@ -321,6 +324,9 @@ def run(max_seconds: Optional[int] = None) -> None:
                 if settle_counter >= config.think_interval_frames:
                     curr_ram = adapter.read_state(emu)
                     if curr_ram.ram_ready:
+                        if curr_ram.map_name and curr_ram.map_id != last_ram_map_id:
+                            agent.memory.location = curr_ram.map_name
+                            last_ram_map_id = curr_ram.map_id
                         agent.memory.rpg_context = navigator.build_prompt_context(curr_ram)
                         if curr_ram.in_battle:
                             agent.memory.screen_type = "battle"

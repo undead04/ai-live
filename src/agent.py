@@ -225,6 +225,45 @@ def _is_near_duplicate(text: str, existing: List[str], threshold: float = 0.65) 
     return False
 
 
+def _recover_partial_json(
+    text: str,
+    fallback_location: str,
+    fallback_subgoal: str,
+) -> Optional[AgentDecision]:
+    """Recover fields from truncated JSON output before resorting to fallback."""
+    if "{" not in text:
+        return None
+    st_m = re.search(r'"screen_type"\s*:\s*"([^"]+)"', text)
+    tl_m = re.search(r'"tool"\s*:\s*"([^"]+)"', text)
+    ta_m = re.search(r'"tool_arg"\s*:\s*"([^"]*)"', text)
+    ac_m = re.search(r'"actions"\s*:\s*(\[[^\]]*\])', text)
+    lo_m = re.search(r'"location"\s*:\s*"([^"]+)"', text)
+    sg_m = re.search(r'"(?:subgoal|current_subgoal)"\s*:\s*"([^"]+)"', text)
+    th_m = re.search(r'"thought"\s*:\s*"([^"]+)"', text)
+
+    recovered_actions: Optional[List[str]] = None
+    if ac_m:
+        try:
+            recovered_actions = _sanitize_actions(json.loads(ac_m.group(1)))
+        except json.JSONDecodeError:
+            recovered_actions = None
+
+    raw_tool = tl_m.group(1).strip().lower() if tl_m else "press_buttons"
+    tool = raw_tool if raw_tool in VALID_TOOLS else "press_buttons"
+    if recovered_actions is None and not st_m and tool == "press_buttons":
+        return None
+
+    return AgentDecision(
+        thought=(th_m.group(1).strip() if th_m else "") or "Để xem bước tiếp theo nên đi đâu nào...",
+        location=(lo_m.group(1).strip() if lo_m else "") or fallback_location,
+        current_subgoal=(sg_m.group(1).strip() if sg_m else "") or fallback_subgoal,
+        actions=recovered_actions or ["A"],
+        screen_type=(st_m.group(1).strip().lower() if st_m else "overworld") or "overworld",
+        tool=tool,
+        tool_arg=ta_m.group(1).strip() if ta_m else "",
+    )
+
+
 def _parse_decision_json(
     raw_text: str,
     fallback_location: str,
@@ -273,6 +312,11 @@ def _parse_decision_json(
         except json.JSONDecodeError:
             pass
 
+    recovered = _recover_partial_json(cleaned, fallback_location, fallback_subgoal)
+    if recovered is not None:
+        return recovered
+
+    print(f"[ParseWarn] raw={_truncate(raw_text, 160)!r}", flush=True)
     return AgentDecision(
         thought="Ủa não hơi lag xíu, thử bấm A xem có gì xảy ra không!",
         location=fallback_location,
@@ -960,10 +1004,11 @@ class BaseGameAgent:
         assistant_json = json.dumps(
             {
                 "screen_type": decision.screen_type,
-                "actions": decision.actions,
-                "location": decision.location,
-                "subgoal": decision.current_subgoal,
-                "thought": decision.thought,
+                "tool": decision.tool,
+                "actions": decision.actions[:6],
+                "location": _truncate(decision.location, 25),
+                "subgoal": _truncate(decision.current_subgoal, 40),
+                "thought": _truncate(decision.thought, 60),
             },
             ensure_ascii=False,
         )
@@ -1133,7 +1178,7 @@ class QwenVLGameAgent(BaseGameAgent):
         with torch.inference_mode():
             generated_ids = self.model.generate(
                 **inputs,
-                max_new_tokens=80,
+                max_new_tokens=180,
                 do_sample=True,
                 temperature=0.4,
                 use_cache=True,
@@ -1239,11 +1284,13 @@ class VLLMOpenAIGameAgent(BaseGameAgent):
         payload: Dict[str, Any] = {
             "model": target_model,
             "messages": messages,
-            "max_tokens": 420 if effective_thinking else 90,
+            "max_tokens": 700 if effective_thinking else 180,
             "temperature": 0.4,
         }
         if supports_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": effective_thinking}
+        if not effective_thinking:
+            payload["response_format"] = {"type": "json_object"}
 
         try:
             resp = self._session.post(
@@ -1253,7 +1300,24 @@ class VLLMOpenAIGameAgent(BaseGameAgent):
             )
             resp.raise_for_status()
             data = resp.json()
-            raw_output = data["choices"][0]["message"]["content"] or ""
+            raw_output = (data["choices"][0]["message"].get("content") or "").strip()
+
+            # If thinking model exhausted max_tokens inside reasoning_content, retry quickly without thinking
+            if not raw_output and effective_thinking:
+                retry_payload = dict(payload)
+                retry_payload["max_tokens"] = 180
+                retry_payload["chat_template_kwargs"] = {"enable_thinking": False}
+                retry_payload["response_format"] = {"type": "json_object"}
+                resp = self._session.post(
+                    f"{target_url}/chat/completions",
+                    json=retry_payload,
+                    timeout=self.timeout,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                raw_output = (data["choices"][0]["message"].get("content") or "").strip()
+                effective_thinking = False
+
             usage = data.get("usage", {})
             in_tok = usage.get("prompt_tokens", "?")
             out_tok = usage.get("completion_tokens", "?")

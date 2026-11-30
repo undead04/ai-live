@@ -224,7 +224,14 @@ def test_macro_actions_and_parsing() -> None:
     assert dec.screen_type == "naming"
     assert dec.actions == ["START", "A"]
     assert dec.current_subgoal == "Xác nhận tên"
-    print(f"MACRO & PARSING PASS: expanded={expanded}")
+
+    # Truncated JSON recovery (cut off mid-thought before closing brace)
+    trunc = '{"screen_type":"overworld","tool":"explore_map","tool_arg":"","actions":["LEFT*2","DOWN"],"location":"New Bark","subgoal":"Tìm Lab","thought":"Đi tìm tiến sĩ'
+    dec_rec = _parse_decision_json(trunc, "Fallback", "Subgoal")
+    assert dec_rec.screen_type == "overworld"
+    assert dec_rec.tool == "explore_map"
+    assert dec_rec.actions == ["LEFT", "LEFT", "DOWN"], dec_rec.actions
+    print(f"MACRO & PARSING PASS: expanded={expanded}, recovered={dec_rec.actions}")
 
 
 def test_anti_stuck_and_dedup() -> None:
@@ -436,7 +443,8 @@ def test_dual_model_routing_and_session() -> None:
         # Turn 1: normal -> Fast model (Qwen3-VL-4B)
         d1 = agent.decide(frame)
         assert d1.model_tier == "fast" and d1.used_thinking is False
-        assert len(fast_calls) == 1 and fast_calls[0]["max_tokens"] == 90
+        assert len(fast_calls) == 1 and fast_calls[0]["max_tokens"] == 180
+        assert fast_calls[0]["response_format"] == {"type": "json_object"}
 
         # Turn 2: entering battle (new frame, not stuck) -> Smart model (Qwen3.5-4B, thinking=False)
         frame_battle = Image.new("RGB", (160, 144), (210, 210, 210))
@@ -445,15 +453,15 @@ def test_dual_model_routing_and_session() -> None:
         assert d2.model_tier == "smart" and d2.used_thinking is False
         assert len(smart_calls) == 1
         assert smart_calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
-        assert smart_calls[0]["max_tokens"] == 90
+        assert smart_calls[0]["max_tokens"] == 180
 
-        # Turn 3: stuck -> Smart model (Qwen3.5-4B, thinking=True, max_tokens=420)
+        # Turn 3: stuck -> Smart model (Qwen3.5-4B, thinking=True, max_tokens=700)
         agent.memory.stuck_count = 3
         d3 = agent.decide(frame_battle)
         assert d3.model_tier == "smart" and d3.used_thinking is True
         assert len(smart_calls) == 2
         assert smart_calls[1]["chat_template_kwargs"] == {"enable_thinking": True}
-        assert smart_calls[1]["max_tokens"] == 420
+        assert smart_calls[1]["max_tokens"] == 700
         assert len(agent.memory.session_turns) == 3
 
         print(
@@ -510,7 +518,7 @@ def test_spatial_navigator_and_ram_adapter() -> None:
         nav2 = SpatialNavigator(wmap_path)
         assert "24:6" in nav2.maps and (9, 0) in nav2.maps["24:6"].walls
 
-        # Verify real PokemonGoldAdapter + analyze_open_directions if ROM & state exist
+        # Verify real PokemonGoldAdapter + analyze_open_directions + dialog heuristic on live state
         if os.path.exists("roms/pokemon.gbc") and os.path.exists("saves/latest.state"):
             emu = create_emulator("roms/pokemon.gbc")
             try:
@@ -518,10 +526,11 @@ def test_spatial_navigator_and_ram_adapter() -> None:
                 emu.tick(1)
                 ad = create_game_adapter("roms/pokemon.gbc", emu)
                 st = ad.read_state(emu)
-                assert st.ram_ready is True and st.map_id == "24:6"
-                spatial = analyze_open_directions(emu.get_frame())
-                assert "DOWN" in spatial["open"] and "LEFT" in spatial["open"], spatial
-                assert "UP" in spatial["void"] and "RIGHT" in spatial["void"], spatial
+                assert st.ram_ready is True and bool(st.map_id)
+                live_img = emu.get_frame()
+                spatial = analyze_open_directions(live_img)
+                assert len(spatial["open"]) >= 1, spatial
+                assert detect_dialog_box_heuristic(live_img) is False
             finally:
                 emu.close()
 

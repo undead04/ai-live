@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import threading
 
+from src.knowledge import SelfLearningKnowledgeBase
 from src.main import run
 
 # Official Nintendo GameBoy boot logo bytes (required by PyBoy header check)
@@ -45,6 +46,7 @@ def start_mock_colab_server() -> tuple[HTTPServer, int]:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             assert "image_b64" in body and len(body["image_b64"]) > 100
             assert "grand_goal" in body and "episodes" in body
+            assert "retrieved_knowledge" in body
             resp = {
                 "thought": "Test thành công trên Windows! Đang kết nối giả lập với Colab AI Server.",
                 "location": "Phòng khởi đầu",
@@ -78,11 +80,13 @@ def main() -> None:
         mp4_path = os.path.join(tmp_dir, "preview.mp4")
         state_path = os.path.join(tmp_dir, "latest.state")
         mem_path = os.path.join(tmp_dir, "memory.json")
+        kb_path = os.path.join(tmp_dir, "knowledge.db")
 
         os.environ["GAME_ROM_PATH"] = rom_path
         os.environ["DRY_RUN_OUTPUT"] = mp4_path
         os.environ["SAVE_STATE_PATH"] = state_path
         os.environ["AI_MEMORY_PATH"] = mem_path
+        os.environ["AI_KNOWLEDGE_DB_PATH"] = kb_path
         os.environ["STREAM_MODE"] = "dry_run"
         os.environ["USE_MOCK_AI"] = "0"
         os.environ["COLAB_API_URL"] = f"http://127.0.0.1:{port}"
@@ -102,10 +106,20 @@ def main() -> None:
         assert mem["location"] == "Phòng khởi đầu"
         assert "Khởi động game thành công" in mem["completed_milestones"]
         assert len(mem["episodes"]) >= 1
+
+        kb = SelfLearningKnowledgeBase(kb_path)
+        try:
+            kb_facts = kb.count()
+            assert kb_facts >= 1, "Knowledge base did not store self-learned facts!"
+            hits = kb.retrieve("Phòng khởi đầu", "hộp thoại")
+            assert any("hộp thoại intro" in item for item in hits), f"Unexpected RAG hits: {hits}"
+        finally:
+            kb.close()
+
         print(
             f"E2E PASS: mp4={mp4_size} bytes, loc='{mem['location']}', "
             f"subgoal='{mem['current_subgoal']}', milestones={mem['completed_milestones']}, "
-            f"episodes={len(mem['episodes'])}"
+            f"episodes={len(mem['episodes'])}, kb_facts={kb_facts}"
         )
     finally:
         srv.shutdown()

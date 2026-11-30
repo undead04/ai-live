@@ -19,6 +19,7 @@ from src.agent import (
 )
 from src.config import StreamConfig
 from src.emulator import BaseEmulator, create_emulator
+from src.knowledge import SelfLearningKnowledgeBase
 from src.preview import LivePreviewServer
 from src.renderer import StreamRenderer
 from src.streamer import FFmpegStreamer
@@ -60,12 +61,15 @@ def run(max_seconds: Optional[int] = None) -> None:
 
     print(f"[Init] Starting emulator with ROM: {config.rom_path}")
     emu = create_emulator(config.rom_path, gba_core_path=config.gba_core_path)
+    kb = SelfLearningKnowledgeBase(config.knowledge_db_path)
+    print(f"[Persistence] Self-learning Knowledge Base ready ({kb.count()} facts)")
 
     if config.use_mock_ai:
         agent: BaseGameAgent = MockAIAgent(
             game_goal=config.game_goal,
             anti_stuck_threshold=config.anti_stuck_threshold,
             max_history=config.max_history_items,
+            knowledge_base=kb,
         )
     elif config.colab_api_url:
         print(f"[Init] Using Remote Colab AI Server: {config.colab_api_url}")
@@ -74,6 +78,7 @@ def run(max_seconds: Optional[int] = None) -> None:
             game_goal=config.game_goal,
             anti_stuck_threshold=config.anti_stuck_threshold,
             max_history=config.max_history_items,
+            knowledge_base=kb,
         )
     else:
         agent = QwenVLGameAgent(
@@ -81,6 +86,7 @@ def run(max_seconds: Optional[int] = None) -> None:
             game_goal=config.game_goal,
             anti_stuck_threshold=config.anti_stuck_threshold,
             max_history=config.max_history_items,
+            knowledge_base=kb,
         )
     _load_persistence(emu, agent, config)
 
@@ -194,6 +200,7 @@ def run(max_seconds: Optional[int] = None) -> None:
         print("[Stream] Interrupted by user.")
     finally:
         _save_persistence(emu, agent, config)
+        kb.close()
         if preview is not None:
             preview.stop()
         streamer.stop()

@@ -7,8 +7,10 @@ import io
 import json
 import random
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from PIL import Image
+
+from src.knowledge import SelfLearningKnowledgeBase
 
 VALID_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "A", "B", "L", "R", "START", "SELECT"}
 
@@ -67,6 +69,7 @@ class AgentMemory:
     completed_milestones: List[str] = field(default_factory=list)
     lessons: List[str] = field(default_factory=list)
     episodes: List[Dict[str, Any]] = field(default_factory=list)
+    retrieved_knowledge: List[str] = field(default_factory=list)
     history: List[str] = field(default_factory=list)
     step_count: int = 0
     last_frame_hash: str = ""
@@ -171,9 +174,12 @@ def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
         if memory.completed_milestones
         else "  - (Chưa có)"
     )
+    knowledge_items = memory.retrieved_knowledge or [
+        f"[{memory.location}] {l}" for l in memory.lessons[-5:]
+    ]
     lessons_str = (
-        "\n".join(f"  - {l}" for l in memory.lessons[-5:])
-        if memory.lessons
+        "\n".join(f"  - {item}" for item in knowledge_items)
+        if knowledge_items
         else "  - (Chưa có)"
     )
     if memory.episodes:
@@ -202,7 +208,7 @@ def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
         f"Vị trí gần nhất: {memory.location}\n"
         f"Mục tiêu trước mắt: {memory.current_subgoal}\n"
         f"Cột mốc đã hoàn thành:\n{milestones_str}\n"
-        f"Bài học/chướng ngại đã ghi nhận:\n{lessons_str}\n"
+        f"Kiến thức tự học liên quan (RAG):\n{lessons_str}\n"
         f"5 lượt gần nhất:\n{episodes_str}"
         f"{stuck_hint}\n\n"
         "Hãy quan sát ảnh màn hình hiện tại và trả về JSON quyết định bước tiếp theo."
@@ -217,10 +223,25 @@ class BaseGameAgent:
         game_goal: str = DEFAULT_GAME_GOAL,
         anti_stuck_threshold: int = 3,
         max_history: int = 8,
+        knowledge_base: Optional[SelfLearningKnowledgeBase] = None,
     ) -> None:
         self.memory = AgentMemory(grand_goal=game_goal)
         self.anti_stuck_threshold = anti_stuck_threshold
         self.max_history = max_history
+        self.knowledge_base = knowledge_base
+
+    def refresh_retrieved_knowledge(self) -> List[str]:
+        if self.knowledge_base is not None:
+            self.memory.retrieved_knowledge = self.knowledge_base.retrieve(
+                self.memory.location,
+                self.memory.current_subgoal,
+                limit=5,
+            )
+        else:
+            self.memory.retrieved_knowledge = [
+                f"[{self.memory.location}] {l}" for l in self.memory.lessons[-5:]
+            ]
+        return self.memory.retrieved_knowledge
 
     def update_stuck_state(self, frame: Image.Image) -> bool:
         frame_hash = _compute_frame_hash(frame)
@@ -249,6 +270,16 @@ class BaseGameAgent:
         if decision.lesson and decision.lesson not in self.memory.lessons:
             self.memory.lessons.append(decision.lesson)
             self.memory.lessons = self.memory.lessons[-5:]
+
+        if self.knowledge_base is not None:
+            if decision.lesson:
+                self.knowledge_base.add(decision.location, decision.lesson, self.memory.step_count)
+            if decision.completed_milestone:
+                self.knowledge_base.add(
+                    decision.location,
+                    f"Đã hoàn thành cột mốc: {decision.completed_milestone}",
+                    self.memory.step_count,
+                )
 
         self.memory.episodes.append(
             {
@@ -309,11 +340,13 @@ class QwenVLGameAgent(BaseGameAgent):
         game_goal: str = DEFAULT_GAME_GOAL,
         anti_stuck_threshold: int = 3,
         max_history: int = 8,
+        knowledge_base: Optional[SelfLearningKnowledgeBase] = None,
     ) -> None:
         super().__init__(
             game_goal=game_goal,
             anti_stuck_threshold=anti_stuck_threshold,
             max_history=max_history,
+            knowledge_base=knowledge_base,
         )
         import torch
         from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
@@ -337,6 +370,8 @@ class QwenVLGameAgent(BaseGameAgent):
         from qwen_vl_utils import process_vision_info
 
         is_stuck = self.update_stuck_state(frame)
+        if self.knowledge_base is not None:
+            self.refresh_retrieved_knowledge()
         user_text = self.build_user_prompt(is_stuck)
 
         messages = [
@@ -398,11 +433,13 @@ class RemoteColabAgent(BaseGameAgent):
         anti_stuck_threshold: int = 3,
         max_history: int = 8,
         timeout: int = 30,
+        knowledge_base: Optional[SelfLearningKnowledgeBase] = None,
     ) -> None:
         super().__init__(
             game_goal=game_goal,
             anti_stuck_threshold=anti_stuck_threshold,
             max_history=max_history,
+            knowledge_base=knowledge_base,
         )
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
@@ -411,6 +448,7 @@ class RemoteColabAgent(BaseGameAgent):
         import requests
 
         is_stuck = self.update_stuck_state(frame)
+        retrieved = self.refresh_retrieved_knowledge()
         buf = io.BytesIO()
         frame.convert("RGB").save(buf, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -422,6 +460,7 @@ class RemoteColabAgent(BaseGameAgent):
             "current_subgoal": self.memory.current_subgoal,
             "completed_milestones": self.memory.completed_milestones,
             "lessons": self.memory.lessons,
+            "retrieved_knowledge": retrieved,
             "episodes": self.memory.episodes,
             "step_count": self.memory.step_count,
             "stuck_count": self.memory.stuck_count,

@@ -25,6 +25,7 @@ class DecideRequest(BaseModel):
     current_subgoal: str = "Vào game và bắt đầu cuộc phiêu lưu."
     completed_milestones: List[str] = []
     lessons: List[str] = []
+    retrieved_knowledge: List[str] = []
     episodes: List[Dict[str, Any]] = []
     step_count: int = 0
     stuck_count: int = 0
@@ -90,6 +91,7 @@ def decide(req: DecideRequest) -> dict:
     _agent.memory.current_subgoal = req.current_subgoal
     _agent.memory.completed_milestones = list(req.completed_milestones)
     _agent.memory.lessons = list(req.lessons)
+    _agent.memory.retrieved_knowledge = list(req.retrieved_knowledge)
     _agent.memory.episodes = list(req.episodes)
     _agent.memory.step_count = req.step_count
     _agent.memory.stuck_count = req.stuck_count

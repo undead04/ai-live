@@ -29,6 +29,8 @@ class DecideRequest(BaseModel):
     episodes: List[Dict[str, Any]] = []
     step_count: int = 0
     stuck_count: int = 0
+    last_outcome: str = "initial"
+    last_diff_pct: float = 0.0
     is_stuck: bool = False
 
 
@@ -105,8 +107,10 @@ def decide(req: DecideRequest) -> dict:
     _agent.memory.episodes = list(req.episodes)
     _agent.memory.step_count = req.step_count
     _agent.memory.stuck_count = req.stuck_count
+    _agent.memory.last_outcome = req.last_outcome
+    _agent.memory.last_diff_pct = req.last_diff_pct
 
-    decision = _agent.decide(img)
+    decision = _agent.decide(img, skip_frame_prep=True, skip_delta_update=True)
     return {
         "thought": decision.thought,
         "location": decision.location,

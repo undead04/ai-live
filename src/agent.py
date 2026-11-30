@@ -2,16 +2,16 @@
 
 import base64
 from dataclasses import dataclass, field
-import hashlib
 import io
 import json
 import random
 import re
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from PIL import Image
 
 from src.knowledge import SelfLearningKnowledgeBase
+from src.vision import classify_visual_delta, prepare_ai_vision_frame
 
 VALID_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "A", "B", "L", "R", "START", "SELECT"}
 _DIRECTIONAL_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT"}
@@ -38,9 +38,13 @@ PHÂN LOẠI MÀN HÌNH (screen_type) & HÀNH ĐỘNG ĐÚNG:
 2. "dialog" (Có khung hộp thoại chữ trắng/đen ở dưới màn hình): Bấm A (hoặc B) để đọc tiếp.
 3. "overworld" (Thấy nhân vật đứng trong phòng/đường đi và KHÔNG có hộp thoại chữ ở dưới):
    - TUYỆT ĐỐI KHÔNG đứng yên bấm A liên tục!
-   - BẮT BUỘC chọn 2 đến 4 phím mũi tên (UP, DOWN, LEFT, RIGHT) để di chuyển tới cầu thang, cửa ra, thảm đỏ hoặc NPC.
+   - Ảnh có kẻ LƯỚI TỌA ĐỘ 3x3 (A1..C3: hàng trên A1-B1-C1, giữa A2-B2-C2, dưới A3-B3-C3). Nhân vật thường ở quanh ô B2.
+   - Tìm ô chứa cầu thang/cửa ra/thảm đỏ (vd: cầu thang ở C1 -> đi RIGHT, UP; thảm đỏ ở B3 -> đi DOWN) và ưu tiên lối ra đã biết trong Sổ Tay.
+   - BẮT BUỘC chọn 2 đến 4 phím mũi tên (UP, DOWN, LEFT, RIGHT).
 4. "menu" (Đang mở túi đồ / Menu ngoài ý muốn): Bấm B để thoát.
 5. "battle" (Đang đấu Pokémon): Chọn FIGHT và tung chiêu (A / phím mũi tên).
+
+Chú ý đọc "Kết quả đo thực tế lượt trước" trong Sổ Tay: nếu vừa bị BỊ CHẶN thì ĐỪNG lặp lại hướng đó!
 
 Các nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, L, R, START, SELECT.
 Quy tắc an toàn: Tuyệt đối chỉ nói về game, không nhắc nội dung nhạy cảm hay xúc phạm.
@@ -86,6 +90,8 @@ class AgentMemory:
     step_count: int = 0
     last_frame_hash: str = ""
     stuck_count: int = 0
+    last_outcome: str = "initial"
+    last_diff_pct: float = 0.0
 
     @property
     def notes(self) -> str:
@@ -102,6 +108,8 @@ class AgentMemory:
             "history": self.history,
             "step_count": self.step_count,
             "stuck_count": self.stuck_count,
+            "last_outcome": self.last_outcome,
+            "last_diff_pct": self.last_diff_pct,
         }
 
     @classmethod
@@ -120,12 +128,9 @@ class AgentMemory:
             history=list(data.get("history", []))[-16:],
             step_count=int(data.get("step_count", 0)),
             stuck_count=int(data.get("stuck_count", 0)),
+            last_outcome=str(data.get("last_outcome") or "initial"),
+            last_diff_pct=float(data.get("last_diff_pct", 0.0)),
         )
-
-
-def _compute_frame_hash(image: Image.Image) -> str:
-    tiny = image.convert("L").resize((40, 36))
-    return hashlib.md5(tiny.tobytes()).hexdigest()
 
 
 def _sanitize_actions(raw_actions: Any) -> List[str]:
@@ -137,14 +142,6 @@ def _sanitize_actions(raw_actions: Any) -> List[str]:
         if str(btn).strip().upper() in VALID_BUTTONS
     ][:5]
     return actions or ["A"]
-
-
-def _prepare_vision_frame(frame: Image.Image) -> Image.Image:
-    """Upscale small pixel-art screens 2x with NEAREST so Vision-LLM sees crisp details."""
-    rgb = frame.convert("RGB")
-    if rgb.width < 300:
-        return rgb.resize((rgb.width * 2, rgb.height * 2), Image.Resampling.NEAREST)
-    return rgb
 
 
 def _word_tokens(text: str) -> Set[str]:
@@ -248,6 +245,14 @@ def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
     else:
         episodes_str = "  - (Lượt đầu tiên)"
 
+    outcome_map = {
+        "blocked": f"BỊ CHẶN (ảnh chỉ đổi {memory.last_diff_pct:.1f}% -> nút vừa bấm vô ích)",
+        "moved": f"ĐÃ DI CHUYỂN/TƯƠNG TÁC (ảnh đổi {memory.last_diff_pct:.1f}%)",
+        "scene_change": f"CHUYỂN CẢNH MỚI (ảnh đổi {memory.last_diff_pct:.1f}%!)",
+        "initial": "Lượt khởi đầu",
+    }
+    feedback_line = outcome_map.get(memory.last_outcome, f"Đổi {memory.last_diff_pct:.1f}%")
+
     stuck_hint = (
         f"\n⚠️ KẸT ĐƯỜNG ({memory.stuck_count} lượt không đổi): "
         "Đổi hướng khác hoặc bấm B / START!"
@@ -256,13 +261,14 @@ def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
     )
 
     return (
+        f"Kết quả đo thực tế lượt trước: {feedback_line}\n"
         f"Cột mốc đã xong:\n{milestones_str}\n"
-        f"Kiến thức tự học (RAG):\n{lessons_str}\n"
+        f"Kiến thức & Lối ra tự học (RAG):\n{lessons_str}\n"
         f"Vị trí: {_truncate(memory.location, 48)} | "
         f"Mục tiêu gần: {_truncate(memory.current_subgoal, 80)}\n"
         f"4 lượt gần nhất:\n{episodes_str}"
         f"{stuck_hint}\n"
-        f"[Lượt #{memory.step_count + 1}] Nhìn ảnh và trả về JSON."
+        f"[Lượt #{memory.step_count + 1}] Nhìn ảnh lưới A1-C3 và trả về JSON."
     )
 
 
@@ -280,6 +286,9 @@ class BaseGameAgent:
         self.anti_stuck_threshold = anti_stuck_threshold
         self.max_history = max_history
         self.knowledge_base = knowledge_base
+        self._prev_frame: Optional[Image.Image] = None
+        self._last_actions: List[str] = []
+        self._last_location: str = ""
 
     def refresh_retrieved_knowledge(self) -> List[str]:
         if self.knowledge_base is not None:
@@ -294,14 +303,33 @@ class BaseGameAgent:
             ]
         return self.memory.retrieved_knowledge
 
-    def update_stuck_state(self, frame: Image.Image) -> bool:
-        frame_hash = _compute_frame_hash(frame)
-        if frame_hash == self.memory.last_frame_hash:
+    def observe_frame(self, frame: Image.Image) -> Tuple[bool, str, float]:
+        """Measure visual delta from previous turn and ground past actions in reality."""
+        outcome, ratio = classify_visual_delta(self._prev_frame, frame)
+        self.memory.last_outcome = outcome
+        self.memory.last_diff_pct = round(ratio * 100.0, 1)
+
+        if self.memory.episodes:
+            self.memory.episodes[-1]["outcome"] = outcome
+
+        if self.knowledge_base is not None and self._last_actions and outcome == "blocked":
+            act_str = ",".join(self._last_actions)
+            self.knowledge_base.record_rule(
+                self._last_location or self.memory.location,
+                self.memory.current_subgoal,
+                self._last_actions,
+                "blocked",
+                f"Bấm {act_str} bị chặn, không đổi hình",
+                self.memory.step_count,
+            )
+
+        if outcome == "blocked":
             self.memory.stuck_count += 1
         else:
             self.memory.stuck_count = 0
-        self.memory.last_frame_hash = frame_hash
-        return self.memory.stuck_count >= self.anti_stuck_threshold
+
+        self._prev_frame = frame.copy()
+        return self.memory.stuck_count >= self.anti_stuck_threshold, outcome, ratio
 
     def build_user_prompt(self, is_stuck: bool) -> str:
         return format_memory_prompt(self.memory, is_stuck)
@@ -320,8 +348,9 @@ class BaseGameAgent:
             decision.lesson = ""
         return decision
 
-    def record_decision(self, decision: AgentDecision) -> None:
+    def record_decision(self, decision: AgentDecision, observed_outcome: str = "moved") -> None:
         self.memory.step_count += 1
+        prev_location = self._last_location or self.memory.location
         self.memory.location = decision.location
         self.memory.current_subgoal = decision.current_subgoal
 
@@ -332,16 +361,46 @@ class BaseGameAgent:
             self.memory.completed_milestones.append(decision.completed_milestone)
             self.memory.completed_milestones = self.memory.completed_milestones[-12:]
 
-        if decision.lesson and not _is_near_duplicate(decision.lesson, self.memory.lessons):
+        should_reflect = (
+            observed_outcome in ("scene_change", "blocked") or self.memory.step_count % 5 == 0
+        )
+
+        if (
+            should_reflect
+            and decision.lesson
+            and not _is_near_duplicate(decision.lesson, self.memory.lessons)
+        ):
             self.memory.lessons.append(decision.lesson)
             self.memory.lessons = self.memory.lessons[-5:]
 
         if self.knowledge_base is not None:
-            if decision.lesson:
-                self.knowledge_base.add(decision.location, decision.lesson, self.memory.step_count)
-            if decision.completed_milestone:
-                self.knowledge_base.add(
+            if observed_outcome == "scene_change" and self._last_actions and prev_location:
+                self.knowledge_base.record_transition(
+                    prev_location, decision.location, self._last_actions, self.memory.step_count
+                )
+                self.knowledge_base.record_rule(
+                    prev_location,
+                    decision.current_subgoal,
+                    self._last_actions,
+                    "scene_change",
+                    f"Đi {','.join(self._last_actions)} chuyển sang [{decision.location}]",
+                    self.memory.step_count,
+                )
+            if should_reflect and decision.lesson:
+                self.knowledge_base.record_rule(
                     decision.location,
+                    decision.current_subgoal,
+                    decision.actions,
+                    observed_outcome if observed_outcome != "initial" else "moved",
+                    decision.lesson,
+                    self.memory.step_count,
+                )
+            if decision.completed_milestone:
+                self.knowledge_base.record_rule(
+                    decision.location,
+                    decision.current_subgoal,
+                    decision.actions,
+                    "scene_change",
                     f"Đã hoàn thành cột mốc: {decision.completed_milestone}",
                     self.memory.step_count,
                 )
@@ -352,13 +411,15 @@ class BaseGameAgent:
                 "location": decision.location,
                 "actions": decision.actions,
                 "thought": decision.thought[:90],
-                "outcome": "stuck" if decision.is_stuck else "moved",
+                "outcome": "stuck" if decision.is_stuck else observed_outcome,
             }
         )
         self.memory.episodes = self.memory.episodes[-5:]
 
         self.memory.history.extend(decision.actions)
         self.memory.history = self.memory.history[-self.max_history * 2:]
+        self._last_actions = list(decision.actions)
+        self._last_location = decision.location
 
     def decide(self, frame: Image.Image) -> AgentDecision:
         raise NotImplementedError
@@ -375,7 +436,7 @@ class MockAIAgent(BaseGameAgent):
     ]
 
     def decide(self, frame: Image.Image) -> AgentDecision:
-        is_stuck = self.update_stuck_state(frame)
+        is_stuck, outcome, _ = self.observe_frame(frame)
         if is_stuck:
             actions = [random.choice(["LEFT", "RIGHT", "B"])]
             thought = "Ôi kẹt tường rồi! Để mình quay xe đi hướng khác thử."
@@ -392,7 +453,7 @@ class MockAIAgent(BaseGameAgent):
             lesson=lesson,
             is_stuck=is_stuck,
         )
-        self.record_decision(decision)
+        self.record_decision(decision, observed_outcome=outcome)
         return decision
 
 
@@ -454,13 +515,22 @@ class QwenVLGameAgent(BaseGameAgent):
             )
         self.model.eval()
 
-    def decide(self, frame: Image.Image) -> AgentDecision:
+    def decide(
+        self,
+        frame: Image.Image,
+        skip_frame_prep: bool = False,
+        skip_delta_update: bool = False,
+    ) -> AgentDecision:
         import torch
         from qwen_vl_utils import process_vision_info
 
         t0 = time.perf_counter()
-        is_stuck = self.update_stuck_state(frame)
-        vision_frame = _prepare_vision_frame(frame)
+        if skip_delta_update:
+            is_stuck = self.memory.stuck_count >= self.anti_stuck_threshold
+            outcome = self.memory.last_outcome
+        else:
+            is_stuck, outcome, _ = self.observe_frame(frame)
+        vision_frame = frame.convert("RGB") if skip_frame_prep else prepare_ai_vision_frame(frame, draw_grid=True)
         if self.knowledge_base is not None:
             self.refresh_retrieved_knowledge()
         system_text = build_system_prompt(self.memory.grand_goal)
@@ -518,7 +588,7 @@ class QwenVLGameAgent(BaseGameAgent):
         )
         decision.is_stuck = is_stuck
         decision = self._apply_anti_stuck_override(decision)
-        self.record_decision(decision)
+        self.record_decision(decision, observed_outcome=outcome)
         return decision
 
 
@@ -546,9 +616,9 @@ class RemoteColabAgent(BaseGameAgent):
     def decide(self, frame: Image.Image) -> AgentDecision:
         import requests
 
-        is_stuck = self.update_stuck_state(frame)
+        is_stuck, outcome, _ = self.observe_frame(frame)
         retrieved = self.refresh_retrieved_knowledge()
-        vision_frame = _prepare_vision_frame(frame)
+        vision_frame = prepare_ai_vision_frame(frame, draw_grid=True)
         buf = io.BytesIO()
         vision_frame.save(buf, format="PNG")
         img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -564,6 +634,8 @@ class RemoteColabAgent(BaseGameAgent):
             "episodes": self.memory.episodes,
             "step_count": self.memory.step_count,
             "stuck_count": self.memory.stuck_count,
+            "last_outcome": self.memory.last_outcome,
+            "last_diff_pct": self.memory.last_diff_pct,
             "is_stuck": is_stuck,
         }
         try:
@@ -593,5 +665,5 @@ class RemoteColabAgent(BaseGameAgent):
             )
 
         decision = self._apply_anti_stuck_override(decision)
-        self.record_decision(decision)
+        self.record_decision(decision, observed_outcome=outcome)
         return decision

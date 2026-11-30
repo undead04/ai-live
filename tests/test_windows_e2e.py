@@ -18,6 +18,7 @@ from src.agent import (
 )
 from src.knowledge import SelfLearningKnowledgeBase
 from src.main import run
+from src.vision import classify_visual_delta, prepare_ai_vision_frame
 
 # Official Nintendo GameBoy boot logo bytes (required by PyBoy header check)
 _NINTENDO_LOGO = bytes([
@@ -56,6 +57,7 @@ def start_mock_colab_server() -> tuple[HTTPServer, int]:
             assert "image_b64" in body and len(body["image_b64"]) > 100
             assert "grand_goal" in body and "episodes" in body
             assert "retrieved_knowledge" in body
+            assert "last_outcome" in body and "last_diff_pct" in body
             resp = {
                 "thought": "Test thành công trên Windows! Đang kết nối giả lập với Colab AI Server.",
                 "location": "Phòng khởi đầu",
@@ -109,15 +111,45 @@ def test_context_budget() -> None:
     print(f"CONTEXT BUDGET PASS: user_prompt={len(user_prompt)} chars, sys_prompt={len(sys_prompt)} chars")
 
 
+def test_vision_delta_and_grid() -> None:
+    """Verify visual delta classification and 2x NEAREST upscaling + 3x3 grid."""
+    from PIL import Image
+
+    img1 = Image.new("RGB", (160, 144), (20, 40, 60))
+    img2 = img1.copy()
+    assert classify_visual_delta(None, img1)[0] == "initial"
+    assert classify_visual_delta(img1, img2)[0] == "blocked"
+
+    # Modify a 20x20 sprite patch (~8% of area) -> moved
+    for x in range(10, 45):
+        for y in range(10, 45):
+            img2.putpixel((x, y), (240, 240, 240))
+    outcome, ratio = classify_visual_delta(img1, img2)
+    assert outcome == "moved", (outcome, ratio)
+
+    # Modify > 50% of pixels -> scene_change
+    img3 = Image.new("RGB", (160, 144), (230, 230, 230))
+    outcome3, ratio3 = classify_visual_delta(img1, img3)
+    assert outcome3 == "scene_change", (outcome3, ratio3)
+
+    gridded = prepare_ai_vision_frame(img1, draw_grid=True)
+    assert gridded.size == (320, 288)
+    print(f"VISION DELTA & GRID PASS: moved={ratio:.2f}, scene_change={ratio3:.2f}, grid_size={gridded.size}")
+
+
 def test_anti_stuck_and_dedup() -> None:
-    """Verify near-duplicate lessons are filtered and stuck loops force directional movement."""
+    """Verify near-duplicate lessons, rule scoring, spatial transitions, and stuck override."""
     tmp_db_dir = tempfile.mkdtemp(prefix="ai_live_dedup_")
     try:
         kb = SelfLearningKnowledgeBase(os.path.join(tmp_db_dir, "kb.db"))
         try:
             assert kb.add("Màn hình tiêu đề", "Phải đọc tiếp các thông báo quan trọng.", 1) is True
             assert kb.add("Màn hình tiêu đề", "Nhớ đọc tiếp các thông báo quan trọng!", 2) is False
-            assert kb.count() == 1
+            assert kb.record_rule("Phòng ngủ", "Tìm đường", ["RIGHT", "UP"], "scene_change", "Đi sang phải rồi lên cầu thang", 3) is True
+            assert kb.record_transition("Phòng ngủ", "Tầng 1", ["RIGHT", "UP"], 3) is True
+            hits = kb.retrieve("Phòng ngủ", "Tìm đường", limit=4)
+            assert any("Lối ra [Phòng ngủ] --(RIGHT,UP)--> [Tầng 1]" in h for h in hits), hits
+            assert any("CẢNH MỚI" in h for h in hits), hits
         finally:
             kb.close()
 
@@ -134,13 +166,14 @@ def test_anti_stuck_and_dedup() -> None:
         fixed = agent._apply_anti_stuck_override(stuck_dec)
         assert any(b in {"UP", "DOWN", "LEFT", "RIGHT"} for b in fixed.actions), fixed.actions
         assert fixed.lesson == ""
-        print(f"ANTI-STUCK & DEDUP PASS: override_actions={fixed.actions}")
+        print(f"ANTI-STUCK & DEDUP PASS: override_actions={fixed.actions}, hits={len(hits)}")
     finally:
         shutil.rmtree(tmp_db_dir, ignore_errors=True)
 
 
 def main() -> None:
     test_context_budget()
+    test_vision_delta_and_grid()
     test_anti_stuck_and_dedup()
     tmp_dir = tempfile.mkdtemp(prefix="ai_live_test_")
     srv, port = start_mock_colab_server()
@@ -197,8 +230,8 @@ def main() -> None:
         try:
             kb_facts = kb.count()
             assert kb_facts >= 1, "Knowledge base did not store self-learned facts!"
-            hits = kb.retrieve("Phòng khởi đầu", "hộp thoại")
-            assert any("hộp thoại intro" in item for item in hits), f"Unexpected RAG hits: {hits}"
+            hits = kb.retrieve("Phòng khởi đầu", "Khởi động game")
+            assert any("Khởi động game thành công" in item for item in hits), f"Unexpected RAG hits: {hits}"
         finally:
             kb.close()
 

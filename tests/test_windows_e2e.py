@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import threading
 
+from src.agent import AgentMemory, build_system_prompt, format_memory_prompt
 from src.knowledge import SelfLearningKnowledgeBase
 from src.main import run
 
@@ -71,7 +72,37 @@ def start_mock_colab_server() -> tuple[HTTPServer, int]:
     return srv, port
 
 
+def test_context_budget() -> None:
+    """Verify prompt size remains strictly bounded even with large accumulated memory."""
+    mem = AgentMemory(
+        grand_goal="Phá đảo Pokémon Emerald nhanh nhất có thể",
+        location="Hang đá siêu dài với tên rất chi tiết và nhiều ký tự thừa ở vùng Hoenn",
+        current_subgoal="Tìm đường ra khỏi hang động và đánh bại tất cả huấn luyện viên trên đường đi",
+        completed_milestones=[f"Hoàn thành cột mốc quan trọng thứ {i} với mô tả rất dài" for i in range(20)],
+        retrieved_knowledge=[f"[Khu vực {i}] Kiến thức tự học cực kỳ dài dòng để kiểm tra giới hạn token #{i}" for i in range(10)],
+        episodes=[
+            {
+                "step": i,
+                "location": f"Khu vực {i}",
+                "actions": ["UP", "DOWN", "LEFT", "RIGHT", "A"],
+                "thought": "Đây là một suy nghĩ rất dài nhằm thử nghiệm bộ cắt ngữ cảnh của agent",
+                "outcome": "moved",
+            }
+            for i in range(15)
+        ],
+        step_count=99,
+        stuck_count=3,
+    )
+    sys_prompt = build_system_prompt(mem.grand_goal)
+    user_prompt = format_memory_prompt(mem, is_stuck=True)
+    assert mem.grand_goal in sys_prompt
+    assert mem.grand_goal not in user_prompt
+    assert len(user_prompt) < 1600, f"User prompt too large: {len(user_prompt)} chars"
+    print(f"CONTEXT BUDGET PASS: user_prompt={len(user_prompt)} chars, sys_prompt={len(sys_prompt)} chars")
+
+
 def main() -> None:
+    test_context_budget()
     tmp_dir = tempfile.mkdtemp(prefix="ai_live_test_")
     srv, port = start_mock_colab_server()
     try:

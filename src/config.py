@@ -38,6 +38,7 @@ class StreamConfig:
     # AI Agent settings
     colab_api_url: str = field(default_factory=lambda: os.getenv("COLAB_API_URL", ""))
     model_id: str = field(default_factory=lambda: os.getenv("AI_MODEL_ID", "Qwen/Qwen2.5-VL-7B-Instruct"))
+    max_vision_pixels: int = field(default_factory=lambda: int(os.getenv("MAX_VISION_PIXELS", str(320 * 240))))
     game_goal: str = field(
         default_factory=lambda: os.getenv(
             "GAME_GOAL",

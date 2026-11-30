@@ -7,6 +7,7 @@ import io
 import json
 import random
 import re
+import time
 from typing import Any, Dict, List, Optional
 from PIL import Image
 
@@ -167,51 +168,63 @@ def _parse_decision_json(
     )
 
 
+def _truncate(text: str, max_chars: int) -> str:
+    clean = " ".join(str(text).split())
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max_chars - 1].rstrip() + "…"
+
+
+def build_system_prompt(grand_goal: str) -> str:
+    """Keep the entire system message static across turns for prefix KV-cache reuse."""
+    goal = _truncate(grand_goal or DEFAULT_GAME_GOAL, 220)
+    return f"{SYSTEM_PROMPT}\n\nMục tiêu hoàn thành game: {goal}"
+
+
 def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
-    """Build a structured 3-tier memory prompt for the Vision-LLM."""
+    """Build a strictly budgeted 3-tier prompt ordered semi-static -> volatile."""
     milestones_str = (
-        "\n".join(f"  - {m}" for m in memory.completed_milestones[-8:])
+        "\n".join(f"  - {_truncate(m, 60)}" for m in memory.completed_milestones[-6:])
         if memory.completed_milestones
         else "  - (Chưa có)"
     )
-    knowledge_items = memory.retrieved_knowledge or [
-        f"[{memory.location}] {l}" for l in memory.lessons[-5:]
+    knowledge_items = memory.retrieved_knowledge[:4] or [
+        f"[{memory.location}] {l}" for l in memory.lessons[-4:]
     ]
     lessons_str = (
-        "\n".join(f"  - {item}" for item in knowledge_items)
+        "\n".join(f"  - {_truncate(item, 95)}" for item in knowledge_items[:4])
         if knowledge_items
         else "  - (Chưa có)"
     )
     if memory.episodes:
         ep_lines = []
-        for ep in memory.episodes[-5:]:
+        for ep in memory.episodes[-4:]:
             acts = ",".join(ep.get("actions", []))
             outcome = ep.get("outcome", "ok")
+            loc = _truncate(ep.get("location", "?"), 24)
+            thought = _truncate(ep.get("thought", ""), 60)
             ep_lines.append(
-                f"  #{ep.get('step', '?')} [{ep.get('location', '?')}] "
-                f"Nút=[{acts}] ({outcome}) | Nghĩ: {ep.get('thought', '')}"
+                f"  #{ep.get('step', '?')} [{loc}] Nút=[{acts}] ({outcome}) | {thought}"
             )
         episodes_str = "\n".join(ep_lines)
     else:
         episodes_str = "  - (Lượt đầu tiên)"
 
     stuck_hint = (
-        f"\n⚠️ CẢNH BÁO KẸT ĐƯỜNG ({memory.stuck_count} lượt màn hình không đổi): "
-        "KHÔNG lặp lại hướng/nút vừa bấm! Hãy đổi hướng khác, hoặc bấm B / START để thoát menu."
+        f"\n⚠️ KẸT ĐƯỜNG ({memory.stuck_count} lượt không đổi): "
+        "Đổi hướng khác hoặc bấm B / START!"
         if is_stuck
         else ""
     )
 
     return (
-        f"=== SỔ TAY HÀNH TRÌNH (Lượt #{memory.step_count + 1}) ===\n"
-        f"Mục tiêu hoàn thành game: {memory.grand_goal}\n"
-        f"Vị trí gần nhất: {memory.location}\n"
-        f"Mục tiêu trước mắt: {memory.current_subgoal}\n"
-        f"Cột mốc đã hoàn thành:\n{milestones_str}\n"
-        f"Kiến thức tự học liên quan (RAG):\n{lessons_str}\n"
-        f"5 lượt gần nhất:\n{episodes_str}"
-        f"{stuck_hint}\n\n"
-        "Hãy quan sát ảnh màn hình hiện tại và trả về JSON quyết định bước tiếp theo."
+        f"Cột mốc đã xong:\n{milestones_str}\n"
+        f"Kiến thức tự học (RAG):\n{lessons_str}\n"
+        f"Vị trí: {_truncate(memory.location, 48)} | "
+        f"Mục tiêu gần: {_truncate(memory.current_subgoal, 80)}\n"
+        f"4 lượt gần nhất:\n{episodes_str}"
+        f"{stuck_hint}\n"
+        f"[Lượt #{memory.step_count + 1}] Nhìn ảnh và trả về JSON."
     )
 
 
@@ -235,11 +248,11 @@ class BaseGameAgent:
             self.memory.retrieved_knowledge = self.knowledge_base.retrieve(
                 self.memory.location,
                 self.memory.current_subgoal,
-                limit=5,
+                limit=4,
             )
         else:
             self.memory.retrieved_knowledge = [
-                f"[{self.memory.location}] {l}" for l in self.memory.lessons[-5:]
+                f"[{self.memory.location}] {l}" for l in self.memory.lessons[-4:]
             ]
         return self.memory.retrieved_knowledge
 
@@ -332,7 +345,7 @@ class MockAIAgent(BaseGameAgent):
 
 
 class QwenVLGameAgent(BaseGameAgent):
-    """Qwen2.5-VL-7B-Instruct agent quantized in 4-bit for Colab T4/L4 GPUs."""
+    """Qwen2.5-VL-7B-Instruct agent quantized in 4-bit with bounded vision tokens & SDPA."""
 
     def __init__(
         self,
@@ -341,6 +354,8 @@ class QwenVLGameAgent(BaseGameAgent):
         anti_stuck_threshold: int = 3,
         max_history: int = 8,
         knowledge_base: Optional[SelfLearningKnowledgeBase] = None,
+        min_pixels: int = 160 * 144,
+        max_pixels: int = 320 * 240,
     ) -> None:
         super().__init__(
             game_goal=game_goal,
@@ -351,31 +366,55 @@ class QwenVLGameAgent(BaseGameAgent):
         import torch
         from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
 
+        self.min_pixels = min_pixels
+        self.max_pixels = max_pixels
+
+        use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+        self.compute_dtype_name = "bfloat16" if use_bf16 else "float16"
+
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
-            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_compute_dtype=compute_dtype,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
         )
-        self.processor = AutoProcessor.from_pretrained(model_id)
-        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        self.processor = AutoProcessor.from_pretrained(
             model_id,
-            quantization_config=bnb_config,
-            device_map="auto",
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
         )
+
+        self.attn_impl = "sdpa"
+        try:
+            self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                model_id,
+                quantization_config=bnb_config,
+                device_map="auto",
+                attn_implementation="sdpa",
+            )
+        except Exception:
+            self.attn_impl = "eager"
+            self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                model_id,
+                quantization_config=bnb_config,
+                device_map="auto",
+            )
         self.model.eval()
 
     def decide(self, frame: Image.Image) -> AgentDecision:
         import torch
         from qwen_vl_utils import process_vision_info
 
+        t0 = time.perf_counter()
         is_stuck = self.update_stuck_state(frame)
         if self.knowledge_base is not None:
             self.refresh_retrieved_knowledge()
+        system_text = build_system_prompt(self.memory.grand_goal)
         user_text = self.build_user_prompt(is_stuck)
 
         messages = [
-            {"role": "system", "content": [{"type": "text", "text": SYSTEM_PROMPT}]},
+            {"role": "system", "content": [{"type": "text", "text": system_text}]},
             {
                 "role": "user",
                 "content": [
@@ -397,13 +436,19 @@ class QwenVLGameAgent(BaseGameAgent):
             return_tensors="pt",
         ).to(self.model.device)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             generated_ids = self.model.generate(
                 **inputs,
-                max_new_tokens=240,
+                max_new_tokens=180,
                 do_sample=True,
-                temperature=0.65,
+                temperature=0.6,
+                use_cache=True,
             )
+
+        in_tokens = int(inputs.input_ids.shape[1])
+        out_tokens = int(generated_ids.shape[1] - in_tokens)
+        dt = time.perf_counter() - t0
+        print(f"[QwenVL] in={in_tokens} out={out_tokens} tok in {dt:.2f}s", flush=True)
 
         trimmed = [
             out_ids[len(in_ids):]

@@ -35,10 +35,14 @@ class DecideRequest(BaseModel):
 def _load_model_bg() -> None:
     global _agent, _load_error, _loading
     model_id = os.getenv("AI_MODEL_ID", "Qwen/Qwen2.5-VL-7B-Instruct")
-    print(f"[ColabServer] Loading {model_id} in 4-bit (may take 1-3 mins on first run)...", flush=True)
+    max_pixels = int(os.getenv("MAX_VISION_PIXELS", str(320 * 240)))
+    print(f"[ColabServer] Loading {model_id} in 4-bit (max_pixels={max_pixels})...", flush=True)
     try:
-        _agent = QwenVLGameAgent(model_id=model_id)
-        print("[ColabServer] Model ready!", flush=True)
+        _agent = QwenVLGameAgent(model_id=model_id, max_pixels=max_pixels)
+        print(
+            f"[ColabServer] Model ready! dtype={_agent.compute_dtype_name}, attn={_agent.attn_impl}",
+            flush=True,
+        )
     except Exception as exc:
         _load_error = repr(exc)
         print(f"[ColabServer] ERROR loading model: {_load_error}", flush=True)
@@ -58,7 +62,13 @@ def health() -> dict:
         return {"status": "error", "error": _load_error}
     if _loading or _agent is None:
         return {"status": "loading", "message": "Model is still downloading/loading into GPU..."}
-    return {"status": "ok", "model_loaded": True}
+    return {
+        "status": "ok",
+        "model_loaded": True,
+        "max_pixels": _agent.max_pixels,
+        "dtype": _agent.compute_dtype_name,
+        "attn_impl": _agent.attn_impl,
+    }
 
 
 @app.post("/decide")

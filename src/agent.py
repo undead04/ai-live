@@ -13,6 +13,7 @@ from PIL import Image
 
 from src.knowledge import SelfLearningKnowledgeBase
 from src.vision import (
+    analyze_open_directions,
     analyze_visual_delta,
     compute_state_hash,
     detect_dialog_box_heuristic,
@@ -38,29 +39,31 @@ DEFAULT_GAME_GOAL = (
     "thu thập 8 Huy hiệu Gym và vô địch Liên đoàn Pokémon."
 )
 
+VALID_TOOLS = {"explore_map", "goto_exit", "interact", "press_buttons"}
+
 SYSTEM_PROMPT = """Bạn là AI VTuber tự chơi game GBA/GameBoy (như Pokémon).
 
-NHÌN ẢNH HIỆN TẠI TRƯỚC, BỘ NHỚ SAU:
-- Ảnh có lưới tọa độ 3x3 (A1..C3; nhân vật thường quanh B2). Luôn tin ảnh hiện tại hơn Sổ Tay cũ.
-- Phân loại `screen_type`:
-  1. "title": Logo/Start/Intro -> `["START"]` hoặc `["A*2"]`.
-  2. "dialog": Hộp thoại chữ ở dưới -> `["A*2"]` (hoặc `["B"]` nếu muốn hủy).
-  3. "naming": Bảng chữ cái nhập tên có chữ END/OK -> di chuyển con trỏ tới END/OK rồi `A`, hoặc thử `["START","A"]` để xác nhận nhanh.
-  4. "menu": Túi đồ/Menu ngoài ý muốn -> `["B"]` để thoát.
-  5. "overworld": Nhân vật đứng trên map, KHÔNG có hộp thoại -> TUYỆT ĐỐI không chỉ bấm A! Đi hướng tới cửa/cầu thang/thảm đỏ (vd `["RIGHT*4","UP*2"]`).
-  6. "battle": Đấu Pokémon -> chọn FIGHT và tung chiêu (`A` / mũi tên).
+NHÌN ẢNH & BẢN ĐỒ 2D TRƯỚC, BỘ NHỚ SAU:
+- Ảnh có lưới 3x3 (A1..C3; nhân vật quanh B2). Quy ước phím: UP=lên hàng 1, DOWN=xuống hàng 3, LEFT=sang trái cột A, RIGHT=sang phải cột C. Vùng đen/xám trơn phẳng là ngoài map (không đi được).
+- Nếu có "Bản đồ 2D" (@=bạn, .=đã đi, #=tường, E=cửa, ?=chưa đi): hãy ưu tiên dùng TOOL cấp cao để hệ thống A*/BFS tự dẫn đường chính xác!
+- Các `tool` hỗ trợ:
+  1. "explore_map": Tự tìm đường 2D khám phá ô `?` chưa đi và né tường/cầu thang lặp (dùng nhiều nhất ở "overworld").
+  2. "goto_exit": Đi bằng A* tới cửa/cầu thang đã biết (`tool_arg`: tên map đích hoặc `""`).
+  3. "interact": Quay mặt và bấm A nói chuyện NPC/kiểm tra đồ (`tool_arg`: `"UP"|"DOWN"|"LEFT"|"RIGHT"` hoặc `""`).
+  4. "press_buttons": Bấm trực tiếp chuỗi nút `actions` (dùng cho `title`, `dialog`, `naming`, `menu`, `battle`, hoặc tinh chỉnh).
 
-Quy tắc học nhanh:
-- Đọc kỹ mục "ĐÃ THỬ VÔ ÍCH (CẤM lặp)" và "Nút CHƯA THỬ" — tuyệt đối không lặp nút vừa bị chặn!
-- Hỗ trợ macro lặp `"RIGHT*4"`, `"A*3"` (tối đa 12 phím sau khi bung).
-- Nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, L, R, START, SELECT. Chỉ nói về game.
+Phân loại `screen_type`: "title" | "dialog" | "naming" (nhập tên -> tới END/OK hoặc START+A) | "menu" (B thoát) | "overworld" | "battle" (FIGHT & chiêu).
+CẤM lặp nút trong mục "ĐÃ THỬ VÔ ÍCH". Nếu vừa bị lặp giữa 2 phòng/cầu thang, TUYỆT ĐỐI đổi hướng hoặc chọn `tool: "explore_map"`.
+Nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, L, R, START, SELECT (hỗ trợ `"RIGHT*4"`). Chỉ nói về game.
 
-Trả về DUY NHẤT 1 JSON ngắn gọn (đưa screen_type & actions lên đầu):
+Trả về DUY NHẤT 1 JSON ngắn gọn:
 {
   "screen_type": "title | dialog | naming | menu | overworld | battle",
-  "actions": ["RIGHT*3", "UP"],
-  "location": "Vị trí thực tế trong ảnh (tối đa 6 từ)",
-  "subgoal": "Mục tiêu ngay trước mắt (tối đa 10 từ)",
+  "tool": "explore_map | goto_exit | interact | press_buttons",
+  "tool_arg": "",
+  "actions": ["DOWN*3"],
+  "location": "Vị trí thực tế (<=6 từ)",
+  "subgoal": "Mục tiêu trước mắt (<=10 từ)",
   "milestone": "Cột mốc lớn vừa xong hoặc \"\"",
   "lesson": "Quy luật thật sự mới hoặc \"\"",
   "thought": "1 câu bình luận tiếng Việt dí dỏm (<=15 từ)"
@@ -74,6 +77,8 @@ class AgentDecision:
     current_subgoal: str
     actions: List[str]
     screen_type: str = "overworld"
+    tool: str = "press_buttons"
+    tool_arg: str = ""
     completed_milestone: str = ""
     lesson: str = ""
     is_stuck: bool = False
@@ -95,6 +100,9 @@ class AgentMemory:
     session_id: str = field(default_factory=lambda: time.strftime("sess_%Y%m%d_%H%M%S"))
     session_turns: List[Dict[str, str]] = field(default_factory=list)
     session_summary: str = ""
+    rpg_context: str = ""
+    open_directions: List[str] = field(default_factory=list)
+    void_directions: List[str] = field(default_factory=list)
     completed_milestones: List[str] = field(default_factory=list)
     lessons: List[str] = field(default_factory=list)
     episodes: List[Dict[str, Any]] = field(default_factory=list)
@@ -124,6 +132,8 @@ class AgentMemory:
             "session_id": self.session_id,
             "session_turns": self.session_turns[-10:],
             "session_summary": self.session_summary,
+            "open_directions": self.open_directions,
+            "void_directions": self.void_directions,
             "completed_milestones": self.completed_milestones,
             "lessons": self.lessons,
             "episodes": self.episodes,
@@ -153,6 +163,8 @@ class AgentMemory:
             session_id=str(data.get("session_id") or time.strftime("sess_%Y%m%d_%H%M%S")),
             session_turns=list(data.get("session_turns", []))[-10:],
             session_summary=str(data.get("session_summary") or ""),
+            open_directions=list(data.get("open_directions", []))[:4],
+            void_directions=list(data.get("void_directions", []))[:4],
             completed_milestones=list(data.get("completed_milestones", []))[-12:],
             lessons=list(data.get("lessons", []))[-5:],
             episodes=list(data.get("episodes", []))[-5:],
@@ -227,6 +239,9 @@ def _parse_decision_json(
             data = json.loads(match.group(0))
             thought = str(data.get("thought", "")).strip()
             screen_type = str(data.get("screen_type", "overworld")).strip().lower() or "overworld"
+            raw_tool = str(data.get("tool", "press_buttons")).strip().lower()
+            tool = raw_tool if raw_tool in VALID_TOOLS else "press_buttons"
+            tool_arg = str(data.get("tool_arg", "")).strip()
             location = str(data.get("location", "")).strip() or fallback_location
             subgoal = (
                 str(
@@ -250,6 +265,8 @@ def _parse_decision_json(
                 current_subgoal=subgoal,
                 actions=actions,
                 screen_type=screen_type,
+                tool=tool,
+                tool_arg=tool_arg,
                 completed_milestone=milestone,
                 lesson=lesson,
             )
@@ -326,20 +343,29 @@ def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
     tabu_str = ", ".join(memory.blocked_actions_here[:5]) if memory.blocked_actions_here else "(Chưa)"
     untried_str = ", ".join(memory.untried_buttons_here[:7]) if memory.untried_buttons_here else "(Đã thử hết)"
 
+    spatial_block = ""
+    if memory.rpg_context:
+        spatial_block = f"{memory.rpg_context[:380]}\n"
+    elif memory.open_directions or memory.void_directions:
+        open_s = ",".join(memory.open_directions) or "Không rõ"
+        void_s = ",".join(memory.void_directions) or "Không"
+        spatial_block = f"Quanh nhân vật (B2): Mở=[{open_s}] | Ngoài map=[{void_s}]\n"
+
     stuck_hint = (
-        f"\n⚠️ KẸT ({memory.stuck_count} lượt): Đổi sang nút CHƯA THỬ hoặc START/B!"
+        f"\n⚠️ KẸT ({memory.stuck_count} lượt): Dùng tool explore_map hoặc đổi hướng Mở!"
         if is_stuck
         else ""
     )
 
     return (
+        f"{spatial_block}"
         f"Lượt trước: {feedback_line}\n"
         f"Trạng thái cảnh: {novelty_line}\n"
         f"ĐÃ THỬ VÔ ÍCH ở cảnh này (CẤM lặp): {tabu_str}\n"
         f"Nút CHƯA THỬ ở đây: {untried_str}\n"
         f"Cột mốc:\n{milestones_str}\n"
         f"Kiến thức RAG:\n{lessons_str}\n"
-        f"Vị trí: {_truncate(memory.location, 42)} | Mục tiêu: {_truncate(memory.current_subgoal, 70)}\n"
+        f"Vị trí: {_truncate(memory.location, 36)} | Mục tiêu: {_truncate(memory.current_subgoal, 60)}\n"
         f"4 lượt gần nhất:\n{episodes_str}"
         f"{stuck_hint}\n"
         f"[Lượt #{memory.step_count + 1}] Nhìn ảnh A1-C3 và trả về JSON."
@@ -374,6 +400,16 @@ def _summarize_evicted_turns(evicted: List[Dict[str, str]]) -> str:
     return " -> ".join(parts)
 
 
+def _extract_loc_actions(raw_json: str) -> Optional[Tuple[str, Tuple[str, ...]]]:
+    try:
+        d = json.loads(raw_json)
+        loc = str(d.get("location", "")).strip().lower()
+        acts = tuple(str(a).strip().upper() for a in d.get("actions", []))
+        return (loc, acts)
+    except Exception:
+        return None
+
+
 def append_session_turn(
     memory: AgentMemory,
     user_summary: str,
@@ -382,7 +418,7 @@ def append_session_turn(
     max_turns: int = 10,
     keep_recent: int = 4,
 ) -> None:
-    """Append a multi-turn session item, merging consecutive reflex turns and compacting in blocks."""
+    """Append a multi-turn session item, collapsing consecutive reflex/repeat turns and compacting in blocks."""
     if tag == "reflex" and memory.session_turns and memory.session_turns[-1].get("tag") == "reflex":
         last = memory.session_turns[-1]
         count = int(last.get("count", "1")) + 1
@@ -390,6 +426,19 @@ def append_session_turn(
         last["user"] = _truncate(f"{user_summary} (x{count})", 240)
         last["assistant"] = _truncate(assistant_json, 220)
         return
+
+    if tag == "llm" and memory.session_turns and memory.session_turns[-1].get("tag") == "llm":
+        last = memory.session_turns[-1]
+        prev_sig = _extract_loc_actions(last.get("assistant", ""))
+        curr_sig = _extract_loc_actions(assistant_json)
+        if prev_sig is not None and prev_sig == curr_sig:
+            count = int(last.get("count", "1")) + 1
+            last["count"] = str(count)
+            last["user"] = _truncate(
+                f"{user_summary} ⚠️ Đang lặp cùng 1 hành động! (x{count})", 240
+            )
+            last["assistant"] = _truncate(assistant_json, 220)
+            return
 
     memory.session_turns.append(
         {
@@ -433,25 +482,34 @@ def format_turn_prompt(memory: AgentMemory, is_stuck: bool) -> str:
     if memory.last_visit_count <= 1:
         novelty_line = "MỚI TINH (lần 1)"
     elif memory.last_visit_count >= 5:
-        novelty_line = f"Cảnh cũ lặp lại (lần {memory.last_visit_count}, hãy tìm hướng/nút mới!)"
+        novelty_line = f"Cảnh cũ lặp lại (lần {memory.last_visit_count}, hãy dùng explore_map hoặc đổi hướng!)"
     else:
         novelty_line = f"Đã qua {memory.last_visit_count} lần"
 
     tabu_str = ", ".join(memory.blocked_actions_here[:5]) if memory.blocked_actions_here else "(Chưa)"
     untried_str = ", ".join(memory.untried_buttons_here[:7]) if memory.untried_buttons_here else "(Đã thử hết)"
+    spatial_block = ""
+    if memory.rpg_context:
+        spatial_block = f"{memory.rpg_context[:420]}\n"
+    elif memory.open_directions or memory.void_directions:
+        open_s = ",".join(memory.open_directions) or "Không rõ"
+        void_s = ",".join(memory.void_directions) or "Không"
+        spatial_block = f"Quanh nhân vật (B2): Mở=[{open_s}] | Ngoài map=[{void_s}]\n"
+
     stuck_hint = (
-        f"\n⚠️ KẸT ({memory.stuck_count} lượt): Suy nghĩ kỹ & đổi sang nút CHƯA THỬ hoặc START/B!"
+        f"\n⚠️ KẸT ({memory.stuck_count} lượt): Hãy chọn tool explore_map hoặc đổi sang hướng Mở!"
         if is_stuck
         else ""
     )
 
     return (
+        f"{spatial_block}"
         f"Lượt trước: {feedback_line}\n"
         f"Trạng thái cảnh: {novelty_line}\n"
         f"ĐÃ THỬ VÔ ÍCH ở cảnh này (CẤM lặp): {tabu_str}\n"
         f"Nút CHƯA THỬ ở đây: {untried_str}\n"
         f"Kiến thức RAG:\n{lessons_str}\n"
-        f"Vị trí: {_truncate(memory.location, 42)} | Mục tiêu: {_truncate(memory.current_subgoal, 70)}"
+        f"Vị trí: {_truncate(memory.location, 36)} | Mục tiêu: {_truncate(memory.current_subgoal, 60)}"
         f"{stuck_hint}\n"
         f"[Lượt #{memory.step_count + 1}] Nhìn ảnh A1-C3 và trả về JSON."
     )
@@ -515,6 +573,9 @@ class BaseGameAgent:
         self._prev_stuck_count: int = 0
         self._micro_repeat_count: int = 0
         self._pending_observation: Optional[Tuple[bool, str, float]] = None
+        self._recent_state_hashes: List[str] = []
+        self._recent_action_seqs: List[str] = []
+        self._steps_since_novel: int = 0
 
     def refresh_retrieved_knowledge(self) -> List[str]:
         if self.knowledge_base is not None:
@@ -536,16 +597,25 @@ class BaseGameAgent:
         idle_noise = measure_idle_noise(idle_frame, frame)
         delta = analyze_visual_delta(self._prev_frame, frame, idle_noise=idle_noise)
         state_hash = compute_state_hash(frame)
+        spatial = analyze_open_directions(frame)
 
         self.memory.last_outcome = delta.outcome
         self.memory.last_diff_pct = round(delta.raw_ratio * 100.0, 1)
         self.memory.last_changed_cells = list(delta.changed_cells)
         self.memory.last_state_hash = state_hash
+        self.memory.open_directions = spatial["open"]
+        self.memory.void_directions = spatial["void"]
 
         if self.memory.episodes:
             self.memory.episodes[-1]["outcome"] = delta.outcome
 
         is_novel = state_hash != self._last_state_hash
+        recent_hash_hits = sum(
+            1 for h in self._recent_state_hashes[-6:] if hamming_distance(state_hash, h) <= 3
+        )
+        self._recent_state_hashes.append(state_hash)
+        self._recent_state_hashes = self._recent_state_hashes[-8:]
+
         if self.knowledge_base is not None:
             if self._last_actions and delta.outcome != "initial":
                 if self._last_state_hash:
@@ -585,6 +655,7 @@ class BaseGameAgent:
                 self._prev_stuck_count >= 2
                 and delta.outcome in ("scene_change", "moved")
                 and self._last_actions
+                and recent_hash_hits == 0
             ):
                 self.knowledge_base.record_reflection(
                     self._last_location or self.memory.location,
@@ -593,6 +664,39 @@ class BaseGameAgent:
                 )
         else:
             self.memory.last_visit_count = 1 if is_novel else self.memory.last_visit_count + 1
+
+        if is_novel:
+            self._steps_since_novel = 0
+        else:
+            self._steps_since_novel += 1
+
+        is_oscillating = (not is_novel) and (
+            recent_hash_hits >= 2
+            or (
+                self._steps_since_novel >= 4
+                and len(self._recent_action_seqs) >= 2
+                and self._recent_action_seqs[-1] == self._recent_action_seqs[-2]
+            )
+        )
+
+        if is_oscillating and self._last_actions:
+            last_seq = ",".join(self._last_actions)
+            if self.knowledge_base is not None:
+                if self._last_state_hash:
+                    self.knowledge_base.record_state_action(
+                        self._last_state_hash,
+                        self._last_actions,
+                        "blocked",
+                        self._last_screen_type or self.memory.screen_type,
+                        self.memory.step_count,
+                    )
+                self.knowledge_base.penalize_contradicting_rules(
+                    self._last_location or self.memory.location,
+                    self._last_actions,
+                    "blocked",
+                )
+            if last_seq not in self.memory.blocked_actions_here:
+                self.memory.blocked_actions_here = ([last_seq] + self.memory.blocked_actions_here)[:8]
 
         if (
             delta.outcome == "micro_change"
@@ -603,7 +707,7 @@ class BaseGameAgent:
         else:
             self._micro_repeat_count = 0
 
-        if delta.outcome == "blocked" or self._micro_repeat_count > 5:
+        if is_oscillating or delta.outcome == "blocked" or self._micro_repeat_count > 5:
             self.memory.stuck_count += 1
         elif delta.outcome in ("moved", "scene_change") or is_novel:
             self.memory.stuck_count = 0
@@ -693,6 +797,10 @@ class BaseGameAgent:
     def _pick_systematic_exploration(self, decision: AgentDecision) -> Optional[List[str]]:
         untried = list(self.memory.untried_buttons_here)
         screen = (decision.screen_type or self.memory.screen_type or "overworld").lower()
+        open_dirs = list(self.memory.open_directions)
+        void_dirs = set(self.memory.void_directions)
+        blocked = set(self.memory.blocked_actions_here)
+        last_lead = self._last_actions[0] if self._last_actions else ""
 
         if screen in ("naming", "menu", "title"):
             if "START" in untried:
@@ -704,6 +812,22 @@ class BaseGameAgent:
             for btn in untried:
                 return [btn]
         else:
+            # 1. Open & untried directions first (3-step burst away from walls/stairs)
+            for d in ("DOWN", "LEFT", "RIGHT", "UP"):
+                if d in open_dirs and d in untried:
+                    cand = [d, d, d]
+                    if ",".join(cand) not in blocked:
+                        return cand
+            # 2. Any open direction not equal to the repeated lead & not blocked
+            for d in open_dirs:
+                if d != last_lead:
+                    cand = [d, d, d]
+                    if ",".join(cand) not in blocked:
+                        return cand
+            # 3. Any untried non-void direction
+            for d in ("RIGHT", "DOWN", "LEFT", "UP"):
+                if d in untried and d not in void_dirs:
+                    return [d, d, d]
             for d in ("RIGHT", "DOWN", "LEFT", "UP"):
                 if d in untried:
                     return [d, d, d]
@@ -714,28 +838,34 @@ class BaseGameAgent:
         return None
 
     def _apply_anti_stuck_override(self, decision: AgentDecision) -> AgentDecision:
-        """Enforce Tabu Mask on known blocked sequences and systematically explore when stuck."""
+        """Enforce Tabu Mask on blocked/looping sequences and switch overworld stuck turns to explore_map."""
         act_seq = ",".join(decision.actions)
-        if act_seq in self.memory.blocked_actions_here:
+        prev_actions = self.memory.episodes[-1].get("actions", []) if self.memory.episodes else []
+        is_repeating_loop = (decision.actions == prev_actions) and self.memory.last_visit_count >= 3
+
+        if act_seq in self.memory.blocked_actions_here or is_repeating_loop:
             alt = self._pick_systematic_exploration(decision)
             if alt is not None and ",".join(alt) not in self.memory.blocked_actions_here:
                 decision.actions = alt
-                decision.thought = "Hướng vừa rồi bị chặn chắc luôn, mình thử nút mới!"
+                if (decision.screen_type or self.memory.screen_type) == "overworld":
+                    decision.tool = "explore_map"
+                decision.thought = "Hướng vừa rồi bị kẹt/lặp rồi, mình chuyển sang hướng Mở khác!"
                 decision.lesson = ""
                 return decision
 
         if not decision.is_stuck:
             return decision
 
-        prev_actions = self.memory.episodes[-1].get("actions", []) if self.memory.episodes else []
         only_non_dir = all(btn not in _DIRECTIONAL_BUTTONS for btn in decision.actions)
-        if decision.actions == prev_actions or only_non_dir:
+        if decision.actions == prev_actions or only_non_dir or act_seq in self.memory.blocked_actions_here:
             systematic = self._pick_systematic_exploration(decision)
             if systematic is not None:
                 decision.actions = systematic
             else:
                 pattern = _EXPLORE_PATTERNS[self.memory.step_count % len(_EXPLORE_PATTERNS)]
                 decision.actions = list(pattern)
+            if (decision.screen_type or self.memory.screen_type) == "overworld":
+                decision.tool = "explore_map"
             decision.thought = "Bị kẹt chỗ cũ rồi, mình thử hướng khác khám phá xem sao!"
             decision.lesson = ""
         return decision
@@ -768,7 +898,13 @@ class BaseGameAgent:
             self.memory.lessons = self.memory.lessons[-5:]
 
         if self.knowledge_base is not None:
-            if observed_outcome == "scene_change" and self._last_actions and prev_location:
+            if (
+                observed_outcome == "scene_change"
+                and self._last_actions
+                and prev_location
+                and prev_location.strip().lower() != decision.location.strip().lower()
+                and self.memory.last_visit_count <= 2
+            ):
                 self.knowledge_base.record_transition(
                     prev_location, decision.location, self._last_actions, self.memory.step_count
                 )
@@ -837,6 +973,8 @@ class BaseGameAgent:
         self._last_location = decision.location
         self._last_state_hash = self.memory.last_state_hash
         self._last_screen_type = decision.screen_type
+        self._recent_action_seqs.append(",".join(decision.actions))
+        self._recent_action_seqs = self._recent_action_seqs[-6:]
 
     def decide(self, frame: Image.Image) -> AgentDecision:
         raise NotImplementedError
@@ -1192,6 +1330,9 @@ class RemoteColabAgent(BaseGameAgent):
             "session_id": self.memory.session_id,
             "session_turns": self.memory.session_turns,
             "session_summary": self.memory.session_summary,
+            "rpg_context": self.memory.rpg_context,
+            "open_directions": self.memory.open_directions,
+            "void_directions": self.memory.void_directions,
             "completed_milestones": self.memory.completed_milestones,
             "lessons": self.memory.lessons,
             "retrieved_knowledge": retrieved,
@@ -1222,6 +1363,8 @@ class RemoteColabAgent(BaseGameAgent):
                 ),
                 actions=_sanitize_actions(data.get("actions", ["A"])),
                 screen_type=str(data.get("screen_type") or self.memory.screen_type or "overworld").strip().lower(),
+                tool=str(data.get("tool") or "press_buttons").strip().lower() if str(data.get("tool") or "press_buttons").strip().lower() in VALID_TOOLS else "press_buttons",
+                tool_arg=str(data.get("tool_arg") or "").strip(),
                 completed_milestone=str(data.get("completed_milestone") or data.get("milestone") or "").strip(),
                 lesson=str(data.get("lesson", "")).strip(),
                 is_stuck=is_stuck,

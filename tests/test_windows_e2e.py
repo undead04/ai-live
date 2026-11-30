@@ -24,9 +24,13 @@ from src.agent import (
     choose_model_route,
     format_memory_prompt,
 )
+from src.emulator import create_emulator
+from src.game_adapter import GameStateSnapshot, create_game_adapter
 from src.knowledge import SelfLearningKnowledgeBase
 from src.main import run
+from src.navigator import SpatialNavigator
 from src.vision import (
+    analyze_open_directions,
     analyze_visual_delta,
     classify_visual_delta,
     compute_state_hash,
@@ -89,6 +93,9 @@ def start_mock_colab_server() -> tuple[HTTPServer, int]:
                 "session_id",
                 "session_turns",
                 "session_summary",
+                "rpg_context",
+                "open_directions",
+                "void_directions",
                 "state_hash",
                 "visit_count",
                 "changed_cells",
@@ -99,6 +106,8 @@ def start_mock_colab_server() -> tuple[HTTPServer, int]:
 
             resp = {
                 "screen_type": "overworld",
+                "tool": "press_buttons",
+                "tool_arg": "",
                 "thought": "Test thành công trên Windows! Đang kết nối giả lập với Colab AI Server.",
                 "location": "Phòng khởi đầu",
                 "current_subgoal": "Đi xuống cầu thang tìm Pokémon khởi đầu",
@@ -458,6 +467,124 @@ def test_dual_model_routing_and_session() -> None:
         s_smart.server_close()
 
 
+def test_spatial_navigator_and_ram_adapter() -> None:
+    """Verify 2D occupancy map, A* routing, BFS frontier exploration, minimap, and PokemonGoldAdapter."""
+    tmp_dir = tempfile.mkdtemp(prefix="ai_live_nav_")
+    try:
+        wmap_path = os.path.join(tmp_dir, "world_map.json")
+        nav = SpatialNavigator(wmap_path)
+        s0 = GameStateSnapshot(has_ram=True, ram_ready=True, game_name="Test", map_id="24:6", map_name="House 1F", x=9, y=1)
+        nav.observe_position(s0)
+
+        # Simulate hitting walls UP and RIGHT at (9,1)
+        assert nav.update_from_step(s0, s0, "UP") == "wall"
+        assert nav.update_from_step(s0, s0, "RIGHT") == "wall"
+
+        # Simulate walking DOWN to (9,2) and LEFT to (8,2)
+        s1 = GameStateSnapshot(has_ram=True, ram_ready=True, game_name="Test", map_id="24:6", map_name="House 1F", x=9, y=2)
+        s2 = GameStateSnapshot(has_ram=True, ram_ready=True, game_name="Test", map_id="24:6", map_name="House 1F", x=8, y=2)
+        assert nav.update_from_step(s0, s1, "DOWN") == "moved"
+        assert nav.update_from_step(s1, s2, "LEFT") == "moved"
+
+        # A* from (9,1) to (8,2) must go DOWN -> LEFT around walls
+        path = nav.plan_astar("24:6", (9, 1), (8, 2))
+        assert path == ["DOWN", "LEFT"], path
+
+        # Frontier exploration from (8,2) yields an unexplored neighbor (not wall, not visited)
+        exp = nav.plan_explore_frontier("24:6", (8, 2))
+        assert len(exp) >= 1 and exp[0] in ("DOWN", "LEFT", "UP"), exp
+
+        # Record warp at (5,7) -> New Bark Town and verify goto_exit reaches it
+        s_door = GameStateSnapshot(has_ram=True, ram_ready=True, game_name="Test", map_id="24:6", map_name="House 1F", x=7, y=2)
+        nav.update_from_step(s2, s_door, "LEFT")
+        s_town = GameStateSnapshot(has_ram=True, ram_ready=True, game_name="Test", map_id="24:4", map_name="New Bark Town", x=13, y=5)
+        assert nav.update_from_step(s_door, s_town, "DOWN") == "warp"
+
+        exit_path = nav.plan_goto_exit("24:6", (9, 1), target_hint="New Bark")
+        assert exit_path and exit_path[-1] == "DOWN", exit_path
+
+        minimap = nav.render_ascii_minimap("24:6", 9, 1, radius=3)
+        assert "@" in minimap and "#" in minimap and "." in minimap
+
+        nav.save()
+        nav2 = SpatialNavigator(wmap_path)
+        assert "24:6" in nav2.maps and (9, 0) in nav2.maps["24:6"].walls
+
+        # Verify real PokemonGoldAdapter + analyze_open_directions if ROM & state exist
+        if os.path.exists("roms/pokemon.gbc") and os.path.exists("saves/latest.state"):
+            emu = create_emulator("roms/pokemon.gbc")
+            try:
+                emu.load_state("saves/latest.state")
+                emu.tick(1)
+                ad = create_game_adapter("roms/pokemon.gbc", emu)
+                st = ad.read_state(emu)
+                assert st.ram_ready is True and st.map_id == "24:6"
+                spatial = analyze_open_directions(emu.get_frame())
+                assert "DOWN" in spatial["open"] and "LEFT" in spatial["open"], spatial
+                assert "UP" in spatial["void"] and "RIGHT" in spatial["void"], spatial
+            finally:
+                emu.close()
+
+        print(f"SPATIAL NAVIGATOR & RAM ADAPTER PASS: astar={path}, exit={exit_path}")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_tools_and_oscillation_breaker() -> None:
+    """Verify tool parsing, ping-pong oscillation detection, session dedup, and clean RAG guard."""
+    raw = '{"screen_type":"overworld","tool":"explore_map","tool_arg":"","actions":["DOWN*3"],"location":"Nhà chính","subgoal":"Ra ngoài","thought":"Khám phá map nào!"}'
+    parsed = _parse_decision_json(raw, "Loc", "Sub")
+    assert parsed.tool == "explore_map" and parsed.actions == ["DOWN", "DOWN", "DOWN"]
+
+    # Corner room: void on top & right, bright walkable floor on bottom & left
+    corner = Image.new("RGB", (160, 144), (95, 95, 95))
+    draw = ImageDraw.Draw(corner)
+    draw.rectangle([0, 60, 100, 143], fill=(235, 225, 200))
+    spatial = analyze_open_directions(corner)
+    assert "DOWN" in spatial["open"] and "LEFT" in spatial["open"], spatial
+    assert "UP" in spatial["void"] and "RIGHT" in spatial["void"], spatial
+
+    tmp_dir = tempfile.mkdtemp(prefix="ai_live_osc_")
+    try:
+        kb = SelfLearningKnowledgeBase(os.path.join(tmp_dir, "kb.db"))
+        try:
+            agent = BaseGameAgent(anti_stuck_threshold=2, knowledge_base=kb)
+            frame_a = corner.copy()
+            frame_b = corner.copy()
+            # Different visual patch (~12% change) simulating ping-pong between stairs A <-> B
+            ImageDraw.Draw(frame_b).rectangle([10, 65, 90, 100], fill=(120, 170, 210))
+
+            for idx in range(5):
+                cur_frame = frame_a if idx % 2 == 0 else frame_b
+                is_stuck, outcome, _ = agent.observe_frame(cur_frame)
+                dec = AgentDecision(
+                    thought="Lên xuống cầu thang",
+                    location="Nhà chính",
+                    current_subgoal="Đi ra",
+                    actions=["RIGHT", "RIGHT", "UP"],
+                    screen_type="overworld",
+                    tool="press_buttons",
+                    is_stuck=is_stuck,
+                )
+                dec = agent._apply_anti_stuck_override(dec)
+                agent.record_decision(dec, observed_outcome=outcome)
+
+            # Oscillation must have triggered stuck/blocked and forced explore_map + open direction!
+            assert agent.memory.stuck_count >= 1 or "RIGHT,RIGHT,UP" in agent.memory.blocked_actions_here
+            assert dec.tool == "explore_map"
+            assert dec.actions[0] in ("DOWN", "LEFT"), dec.actions
+            # Repeated LLM turns should have collapsed instead of filling session_turns
+            assert len(agent.memory.session_turns) <= 3, len(agent.memory.session_turns)
+            # Same-location scene_change rules must NOT be recorded
+            assert kb.count() == 0 or all("chuyển sang [Nhà chính]" not in r for r in kb.retrieve("Nhà chính", "Đi ra", limit=6))
+
+            print(f"TOOLS & OSCILLATION BREAKER PASS: forced_tool={dec.tool}, actions={dec.actions}, turns={len(agent.memory.session_turns)}")
+        finally:
+            kb.close()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def main() -> None:
     test_context_budget()
     test_vision_delta_and_grid()
@@ -465,6 +592,8 @@ def main() -> None:
     test_anti_stuck_and_dedup()
     test_system1_fast_reflex()
     test_dual_model_routing_and_session()
+    test_spatial_navigator_and_ram_adapter()
+    test_tools_and_oscillation_breaker()
     tmp_dir = tempfile.mkdtemp(prefix="ai_live_test_")
     srv, port = start_mock_colab_server()
     try:
@@ -474,12 +603,14 @@ def main() -> None:
         state_path = os.path.join(tmp_dir, "latest.state")
         mem_path = os.path.join(tmp_dir, "memory.json")
         kb_path = os.path.join(tmp_dir, "knowledge.db")
+        wmap_path = os.path.join(tmp_dir, "world_map.json")
 
         os.environ["GAME_ROM_PATH"] = rom_path
         os.environ["DRY_RUN_OUTPUT"] = mp4_path
         os.environ["SAVE_STATE_PATH"] = state_path
         os.environ["AI_MEMORY_PATH"] = mem_path
         os.environ["AI_KNOWLEDGE_DB_PATH"] = kb_path
+        os.environ["WORLD_MAP_PATH"] = wmap_path
         os.environ["STREAM_MODE"] = "preview"
         os.environ["USE_MOCK_AI"] = "0"
         os.environ["COLAB_API_URL"] = f"http://127.0.0.1:{port}"

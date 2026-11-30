@@ -21,10 +21,13 @@ from src.agent import (
 )
 from src.config import StreamConfig
 from src.emulator import BaseEmulator, create_emulator
+from src.game_adapter import GameStateSnapshot, create_game_adapter
 from src.knowledge import SelfLearningKnowledgeBase
+from src.navigator import DIR_DELTAS, SpatialNavigator
 from src.preview import LivePreviewServer
 from src.renderer import StreamRenderer
 from src.streamer import FFmpegStreamer
+from src.vision import detect_dialog_box_heuristic
 
 
 def _ensure_parent_dir(file_path: str) -> None:
@@ -44,12 +47,19 @@ def _load_persistence(emu: BaseEmulator, agent: BaseGameAgent, config: StreamCon
         print(f"[Persistence] Loaded AI memory from {config.memory_path}")
 
 
-def _save_persistence(emu: BaseEmulator, agent: BaseGameAgent, config: StreamConfig) -> None:
+def _save_persistence(
+    emu: BaseEmulator,
+    agent: BaseGameAgent,
+    config: StreamConfig,
+    navigator: Optional[SpatialNavigator] = None,
+) -> None:
     _ensure_parent_dir(config.save_state_path)
     _ensure_parent_dir(config.memory_path)
     emu.save_state(config.save_state_path)
     with open(config.memory_path, "w", encoding="utf-8") as f:
         json.dump(agent.memory.to_dict(), f, ensure_ascii=False, indent=2)
+    if navigator is not None:
+        navigator.save()
     print(f"[Persistence] Auto-saved state & memory at {time.strftime('%H:%M:%S')}")
 
 
@@ -63,8 +73,13 @@ def run(max_seconds: Optional[int] = None) -> None:
 
     print(f"[Init] Starting emulator with ROM: {config.rom_path}")
     emu = create_emulator(config.rom_path, gba_core_path=config.gba_core_path)
+    adapter = create_game_adapter(config.rom_path, emu)
+    navigator = SpatialNavigator(config.world_map_path)
     kb = SelfLearningKnowledgeBase(config.knowledge_db_path)
-    print(f"[Persistence] Self-learning Knowledge Base ready ({kb.count()} facts)")
+    print(
+        f"[Persistence] Knowledge Base ready ({kb.count()} facts) | "
+        f"Adapter={type(adapter).__name__} | Maps={len(navigator.maps)}"
+    )
 
     if config.use_mock_ai:
         agent: BaseGameAgent = MockAIAgent(
@@ -145,6 +160,11 @@ def run(max_seconds: Optional[int] = None) -> None:
 
     settle_counter = 0
     settle_frame: Optional[Image.Image] = None
+    nav_mode = ""
+    nav_target = ""
+    nav_steps_left = 0
+    step_start_ram: Optional[GameStateSnapshot] = None
+    step_dir: Optional[str] = None
 
     def think_worker(snapshot: Image.Image) -> None:
         nonlocal is_thinking, latest_decision
@@ -175,13 +195,49 @@ def run(max_seconds: Optional[int] = None) -> None:
                     renderer.set_thought(latest_decision.thought)
                     is_stuck = latest_decision.is_stuck
                     is_fast_reflex = latest_decision.is_fast_reflex
-                    if latest_decision.used_thinking:
-                        current_brain_label = "QWEN3.5-THINK"
-                    elif latest_decision.model_tier == "smart":
-                        current_brain_label = "QWEN3.5"
+                    nav_mode = ""
+                    nav_target = ""
+                    nav_steps_left = 0
+                    curr_ram = adapter.read_state(emu)
+
+                    if latest_decision.tool == "explore_map" and curr_ram.ram_ready and not curr_ram.in_battle:
+                        path = navigator.plan_explore_frontier(
+                            curr_ram.map_id, (curr_ram.x, curr_ram.y), max_steps=6
+                        )
+                        if path:
+                            action_queue.append(path[0])
+                            nav_mode = "explore_map"
+                            nav_steps_left = 5
+                            current_brain_label = "2D-NAV"
+                        else:
+                            action_queue.extend(latest_decision.actions)
+                    elif latest_decision.tool == "goto_exit" and curr_ram.ram_ready and not curr_ram.in_battle:
+                        path = navigator.plan_goto_exit(
+                            curr_ram.map_id, (curr_ram.x, curr_ram.y), target_hint=latest_decision.tool_arg
+                        )
+                        if path:
+                            action_queue.append(path[0])
+                            nav_mode = "goto_exit"
+                            nav_target = latest_decision.tool_arg
+                            nav_steps_left = 7
+                            current_brain_label = "2D-NAV"
+                        else:
+                            action_queue.extend(latest_decision.actions)
+                    elif latest_decision.tool == "interact":
+                        arg_d = latest_decision.tool_arg.strip().upper()
+                        if arg_d in DIR_DELTAS:
+                            action_queue.extend([arg_d, "A"])
+                        else:
+                            action_queue.append("A")
                     else:
-                        current_brain_label = "MOCK-AI" if config.use_mock_ai else "QWEN3-4B"
-                    action_queue.extend(latest_decision.actions)
+                        if latest_decision.used_thinking:
+                            current_brain_label = "QWEN3.5-THINK"
+                        elif latest_decision.model_tier == "smart":
+                            current_brain_label = "QWEN3.5"
+                        else:
+                            current_brain_label = "MOCK-AI" if config.use_mock_ai else "QWEN3-4B"
+                        action_queue.extend(latest_decision.actions)
+
                     latest_decision = None
                 currently_thinking = is_thinking
 
@@ -194,8 +250,42 @@ def run(max_seconds: Optional[int] = None) -> None:
                     button_timer = config.action_gap_frames
             elif button_timer > 0:
                 button_timer -= 1
+                if button_timer == 0 and step_start_ram is not None:
+                    curr_ram = adapter.read_state(emu)
+                    if curr_ram.ram_ready:
+                        blocked_ev = curr_ram.in_battle or detect_dialog_box_heuristic(emu.get_frame())
+                        step_res = navigator.update_from_step(
+                            step_start_ram, curr_ram, step_dir, blocked_by_event=blocked_ev
+                        )
+                        if nav_mode and nav_steps_left > 0:
+                            if step_res in ("warp", "event") or curr_ram.in_battle:
+                                nav_mode = ""
+                                nav_steps_left = 0
+                                action_queue.clear()
+                            else:
+                                next_path = (
+                                    navigator.plan_explore_frontier(
+                                        curr_ram.map_id, (curr_ram.x, curr_ram.y), max_steps=6
+                                    )
+                                    if nav_mode == "explore_map"
+                                    else navigator.plan_goto_exit(
+                                        curr_ram.map_id, (curr_ram.x, curr_ram.y), target_hint=nav_target
+                                    )
+                                )
+                                if next_path:
+                                    action_queue.append(next_path[0])
+                                    nav_steps_left -= 1
+                                    current_brain_label = "2D-NAV"
+                                else:
+                                    nav_mode = ""
+                                    nav_steps_left = 0
+                    step_start_ram = None
+                    step_dir = None
             elif action_queue:
                 next_btn = action_queue.popleft()
+                if next_btn in DIR_DELTAS:
+                    step_start_ram = adapter.read_state(emu)
+                    step_dir = next_btn
                 emu.press(next_btn)
                 active_button = next_btn
                 button_timer = config.action_hold_frames
@@ -229,6 +319,14 @@ def run(max_seconds: Optional[int] = None) -> None:
                     settle_frame = game_img.copy()
                 settle_counter += 1
                 if settle_counter >= config.think_interval_frames:
+                    curr_ram = adapter.read_state(emu)
+                    if curr_ram.ram_ready:
+                        agent.memory.rpg_context = navigator.build_prompt_context(curr_ram)
+                        if curr_ram.in_battle:
+                            agent.memory.screen_type = "battle"
+                    else:
+                        agent.memory.rpg_context = ""
+
                     fast_decision = agent.try_fast_reflex(game_img, idle_frame=settle_frame)
                     settle_counter = 0
                     settle_frame = None
@@ -260,6 +358,8 @@ def run(max_seconds: Optional[int] = None) -> None:
 
             if currently_thinking:
                 status = current_route_label
+            elif nav_mode and (action_queue or active_button is not None):
+                status = "NAV-EXPLORE"
             elif is_fast_reflex and (action_queue or active_button is not None):
                 status = "FAST-REFLEX"
             else:
@@ -289,7 +389,7 @@ def run(max_seconds: Optional[int] = None) -> None:
                 preview.update_frame(rgb_bytes)
 
             if (loop_start - last_save_time) >= config.auto_save_interval_sec:
-                _save_persistence(emu, agent, config)
+                _save_persistence(emu, agent, config, navigator=navigator)
                 last_save_time = loop_start
 
             frame_count += 1
@@ -299,7 +399,7 @@ def run(max_seconds: Optional[int] = None) -> None:
     except KeyboardInterrupt:
         print("[Stream] Interrupted by user.")
     finally:
-        _save_persistence(emu, agent, config)
+        _save_persistence(emu, agent, config, navigator=navigator)
         kb.close()
         if preview is not None:
             preview.stop()

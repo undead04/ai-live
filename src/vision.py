@@ -1,7 +1,7 @@
 """Visual delta measurement, dHash state fingerprinting, dialog detection, and 3x3 grid overlay."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -144,6 +144,55 @@ def detect_dialog_box_heuristic(frame: Image.Image) -> bool:
     has_top_border = bool(np.any(row_dark_frac >= 0.45))
 
     return bright_frac >= 0.42 and 0.02 <= dark_frac <= 0.38 and has_top_border
+
+
+def analyze_open_directions(frame: Image.Image) -> Dict[str, List[str]]:
+    """Detect open vs out-of-bounds void cardinal directions around center (B2)."""
+    arr = np.asarray(
+        frame.convert("RGB").resize((90, 81), Image.Resampling.NEAREST),
+        dtype=np.float32,
+    )
+    h, w, _ = arr.shape
+    corners = [
+        arr[0:8, 0:8],
+        arr[0:8, w - 8 : w],
+        arr[h - 8 : h, 0:8],
+        arr[h - 8 : h, w - 8 : w],
+    ]
+    void_colors: List[np.ndarray] = []
+    for patch in corners:
+        std_val = float(np.mean(np.std(patch, axis=(0, 1))))
+        mean_rgb = np.mean(patch, axis=(0, 1))
+        spread = float(np.max(mean_rgb) - np.min(mean_rgb))
+        bright = float(np.mean(mean_rgb))
+        if std_val < 4.0 and spread < 18.0 and bright < 145.0:
+            void_colors.append(mean_rgb)
+
+    regions = {
+        "UP": arr[0:27, 30:60],
+        "DOWN": arr[54:81, 30:60],
+        "LEFT": arr[27:54, 0:30],
+        "RIGHT": arr[27:54, 60:90],
+    }
+    open_dirs: List[str] = []
+    void_dirs: List[str] = []
+
+    for direction, region in regions.items():
+        is_void = False
+        if void_colors:
+            reg_std = float(np.mean(np.std(region, axis=(0, 1))))
+            if reg_std < 16.0:
+                for vc in void_colors:
+                    diff = np.max(np.abs(region - vc), axis=-1)
+                    if float(np.mean(diff < 14.0)) > 0.72:
+                        is_void = True
+                        break
+        if is_void:
+            void_dirs.append(direction)
+        else:
+            open_dirs.append(direction)
+
+    return {"open": open_dirs, "void": void_dirs}
 
 
 def prepare_ai_vision_frame(frame: Image.Image, draw_grid: bool = True) -> Image.Image:

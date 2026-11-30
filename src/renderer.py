@@ -287,6 +287,8 @@ class StreamRenderer:
         frame_accent = (
             (239, 68, 68)
             if is_stuck
+            else (20, 184, 166)
+            if status_label == "NAV-EXPLORE"
             else (192, 132, 252)
             if status_label == "DEEP-THINK"
             else (251, 146, 60)
@@ -340,6 +342,9 @@ class StreamRenderer:
         elif status_label == "FAST-REFLEX":
             badge_color = (56, 189, 248)
             badge_text = "FAST-REFLEX"
+        elif status_label == "NAV-EXPLORE":
+            badge_color = (20, 184, 166)
+            badge_text = "NAV-EXPLORE"
         elif status_label == "DEEP-THINK":
             badge_color = (192, 132, 252)
             badge_text = "DEEP-THINK"

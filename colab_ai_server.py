@@ -28,6 +28,9 @@ class DecideRequest(BaseModel):
     session_id: str = ""
     session_turns: List[Dict[str, str]] = []
     session_summary: str = ""
+    rpg_context: str = ""
+    open_directions: List[str] = []
+    void_directions: List[str] = []
     completed_milestones: List[str] = []
     lessons: List[str] = []
     retrieved_knowledge: List[str] = []
@@ -115,6 +118,8 @@ def decide(req: DecideRequest) -> dict:
             "completed_milestone": "",
             "lesson": "",
             "actions": ["A"],
+            "tool": "press_buttons",
+            "tool_arg": "",
             "model_tier": "fast",
             "used_thinking": False,
         }
@@ -127,6 +132,8 @@ def decide(req: DecideRequest) -> dict:
             "completed_milestone": "",
             "lesson": "",
             "actions": ["A"],
+            "tool": "press_buttons",
+            "tool_arg": "",
             "model_tier": "fast",
             "used_thinking": False,
         }
@@ -143,6 +150,9 @@ def decide(req: DecideRequest) -> dict:
         _agent.memory.session_id = req.session_id
     _agent.memory.session_turns = list(req.session_turns)
     _agent.memory.session_summary = req.session_summary
+    _agent.memory.rpg_context = req.rpg_context
+    _agent.memory.open_directions = list(req.open_directions)
+    _agent.memory.void_directions = list(req.void_directions)
     _agent.memory.completed_milestones = list(req.completed_milestones)
     _agent.memory.lessons = list(req.lessons)
     _agent.memory.retrieved_knowledge = list(req.retrieved_knowledge)
@@ -170,6 +180,8 @@ def decide(req: DecideRequest) -> dict:
         "completed_milestone": decision.completed_milestone,
         "lesson": decision.lesson,
         "actions": decision.actions,
+        "tool": decision.tool,
+        "tool_arg": decision.tool_arg,
         "model_tier": decision.model_tier,
         "used_thinking": decision.used_thinking,
     }

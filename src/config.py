@@ -33,6 +33,7 @@ class StreamConfig:
     save_state_path: str = field(default_factory=lambda: os.getenv("SAVE_STATE_PATH", "saves/latest.state"))
     memory_path: str = field(default_factory=lambda: os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json"))
     knowledge_db_path: str = field(default_factory=lambda: os.getenv("AI_KNOWLEDGE_DB_PATH", "saves/knowledge.db"))
+    world_map_path: str = field(default_factory=lambda: os.getenv("WORLD_MAP_PATH", "saves/world_map.json"))
     dry_run_output: str = field(default_factory=lambda: os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4"))
 
     # AI Agent settings

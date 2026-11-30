@@ -47,7 +47,7 @@ class StreamConfig:
         )
     )
     use_mock_ai: bool = field(default_factory=lambda: os.getenv("USE_MOCK_AI", "0") == "1")
-    think_interval_frames: int = 90  # ~3 seconds at 30fps between AI decisions
+    think_interval_frames: int = 15  # ~0.5 seconds at 30fps between AI decisions
     action_hold_frames: int = 8      # Hold each GameBoy button for ~0.26s
     action_gap_frames: int = 6       # Gap between button presses
     anti_stuck_threshold: int = 2    # Trigger override after N identical screenshots

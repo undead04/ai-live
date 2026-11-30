@@ -40,7 +40,7 @@ PHÂN LOẠI MÀN HÌNH (screen_type) & HÀNH ĐỘNG ĐÚNG:
    - TUYỆT ĐỐI KHÔNG đứng yên bấm A liên tục!
    - Ảnh có kẻ LƯỚI TỌA ĐỘ 3x3 (A1..C3: hàng trên A1-B1-C1, giữa A2-B2-C2, dưới A3-B3-C3). Nhân vật thường ở quanh ô B2.
    - Tìm ô chứa cầu thang/cửa ra/thảm đỏ (vd: cầu thang ở C1 -> đi RIGHT, UP; thảm đỏ ở B3 -> đi DOWN) và ưu tiên lối ra đã biết trong Sổ Tay.
-   - BẮT BUỘC chọn 2 đến 4 phím mũi tên (UP, DOWN, LEFT, RIGHT).
+   - BẮT BUỘC chọn 3 đến 6 phím mũi tên (UP, DOWN, LEFT, RIGHT).
 4. "menu" (Đang mở túi đồ / Menu ngoài ý muốn): Bấm B để thoát.
 5. "battle" (Đang đấu Pokémon): Chọn FIGHT và tung chiêu (A / phím mũi tên).
 
@@ -140,7 +140,7 @@ def _sanitize_actions(raw_actions: Any) -> List[str]:
         str(btn).strip().upper()
         for btn in raw_actions
         if str(btn).strip().upper() in VALID_BUTTONS
-    ][:5]
+    ][:6]
     return actions or ["A"]
 
 
@@ -562,7 +562,7 @@ class QwenVLGameAgent(BaseGameAgent):
         with torch.inference_mode():
             generated_ids = self.model.generate(
                 **inputs,
-                max_new_tokens=180,
+                max_new_tokens=120,
                 do_sample=True,
                 temperature=0.6,
                 use_cache=True,

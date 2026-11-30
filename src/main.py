@@ -37,7 +37,7 @@ def _load_persistence(emu: BaseEmulator, agent: BaseGameAgent, config: StreamCon
 
     if os.path.exists(config.memory_path):
         with open(config.memory_path, "r", encoding="utf-8") as f:
-            agent.memory = AgentMemory.from_dict(json.load(f))
+            agent.memory = AgentMemory.from_dict(json.load(f), default_goal=config.game_goal)
         print(f"[Persistence] Loaded AI memory from {config.memory_path}")
 
 
@@ -62,14 +62,26 @@ def run(max_seconds: Optional[int] = None) -> None:
     emu = create_emulator(config.rom_path, gba_core_path=config.gba_core_path)
 
     if config.use_mock_ai:
-        agent: BaseGameAgent = MockAIAgent(config.anti_stuck_threshold, config.max_history_items)
+        agent: BaseGameAgent = MockAIAgent(
+            game_goal=config.game_goal,
+            anti_stuck_threshold=config.anti_stuck_threshold,
+            max_history=config.max_history_items,
+        )
     elif config.colab_api_url:
         print(f"[Init] Using Remote Colab AI Server: {config.colab_api_url}")
         agent = RemoteColabAgent(
-            config.colab_api_url, config.anti_stuck_threshold, config.max_history_items
+            config.colab_api_url,
+            game_goal=config.game_goal,
+            anti_stuck_threshold=config.anti_stuck_threshold,
+            max_history=config.max_history_items,
         )
     else:
-        agent = QwenVLGameAgent(config.model_id, config.anti_stuck_threshold, config.max_history_items)
+        agent = QwenVLGameAgent(
+            config.model_id,
+            game_goal=config.game_goal,
+            anti_stuck_threshold=config.anti_stuck_threshold,
+            max_history=config.max_history_items,
+        )
     _load_persistence(emu, agent, config)
 
     renderer = StreamRenderer(config.width, config.height)

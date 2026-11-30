@@ -1,4 +1,4 @@
-"""Vision-LLM Game AI Agent with anti-stuck detection and JSON action parsing."""
+"""Vision-LLM Game AI Agent with 3-tier memory, quest goals, and anti-stuck detection."""
 
 import base64
 from dataclasses import dataclass, field
@@ -7,24 +7,39 @@ import io
 import json
 import random
 import re
-from typing import List
+from typing import Any, Dict, List
 from PIL import Image
 
 VALID_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "A", "B", "L", "R", "START", "SELECT"}
 
-SYSTEM_PROMPT = """Bạn là một AI VTuber đang livestream chơi game Pokémon trên YouTube.
-Nhiệm vụ của bạn:
-1. Quan sát ảnh màn hình game hiện tại và ghi chú mục tiêu của bản thân.
-2. Viết suy nghĩ nội tâm bằng tiếng Việt thật tự nhiên, hài hước, lôi cuốn (tối đa 2 câu ngắn) để hiển thị cho khán giả đọc.
-3. Chọn 1 đến 5 nút bấm GBA/GameBoy tiếp theo để tiến triển trong game.
+DEFAULT_GAME_GOAL = (
+    "Khám phá thế giới Pokémon, nhận Pokémon khởi đầu, luyện cấp, "
+    "thu thập 8 Huy hiệu Gym và vô địch Liên đoàn Pokémon."
+)
+
+SYSTEM_PROMPT = """Bạn là một AI VTuber đang livestream tự chơi game GBA/GameBoy (như Pokémon) trên YouTube.
+
+NHIỆM VỤ CỦA BẠN:
+1. Quan sát kỹ ảnh màn hình game hiện tại và đối chiếu với Sổ Tay Hành Trình (mục tiêu lớn, vị trí, cột mốc đã xong, bài học và 5 lượt gần nhất).
+2. Xác định rõ tình huống đang diễn ra trên màn hình:
+   - Màn hình tiêu đề / Intro: Bấm START hoặc A để vào game.
+   - Hộp thoại chữ (Dialog): Bấm A (hoặc B) để đọc tiếp.
+   - Đang ở Menu / Túi đồ ngoài ý muốn: Bấm B để quay lại.
+   - Đang trong trận đấu (Battle): Chọn FIGHT và tung chiêu (bấm A / phím mũi tên).
+   - Đang di chuyển trên bản đồ (Overworld): Đi về phía cửa ra, cầu thang, NPC hoặc mục tiêu trước mắt. Tránh lặp lại hướng vừa bị kẹt.
+3. Viết suy nghĩ nội tâm bằng tiếng Việt tự nhiên, hài hước, lôi cuốn (1-2 câu ngắn) để khán giả đọc trên livestream.
+4. Chọn 1 đến 5 nút bấm tiếp theo hợp lý nhất để tiến gần hơn tới mục tiêu hoàn thành.
 
 Các nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, L, R, START, SELECT.
 Quy tắc an toàn: Tuyệt đối chỉ nói về game, không nhắc nội dung nhạy cảm hay xúc phạm.
 
-Trả về DUY NHẤT một JSON hợp lệ theo mẫu sau (không thêm giải thích ngoài JSON):
+Trả về DUY NHẤT một JSON hợp lệ (không thêm chữ ngoài JSON):
 {
-  "thought": "Suy nghĩ hài hước ngắn gọn bằng tiếng Việt",
-  "notes": "Mục tiêu hiện tại (tối đa 12 từ)",
+  "location": "Vị trí/trạng thái ngắn gọn (vd: Màn hình chính, Phòng ngủ, Ngoài đường, Trận đấu)",
+  "current_subgoal": "Mục tiêu trước mắt cần làm ngay (tối đa 12 từ)",
+  "completed_milestone": "Cột mốc quan trọng vừa hoàn thành (hoặc chuỗi rỗng \"\" nếu chưa có)",
+  "lesson": "Kinh nghiệm/chướng ngại vừa phát hiện (hoặc \"\" nếu không có)",
+  "thought": "Suy nghĩ nội tâm hài hước bằng tiếng Việt cho khán giả đọc (1-2 câu)",
   "actions": ["UP", "A"]
 }"""
 
@@ -32,30 +47,63 @@ Trả về DUY NHẤT một JSON hợp lệ theo mẫu sau (không thêm giải 
 @dataclass
 class AgentDecision:
     thought: str
-    notes: str
+    location: str
+    current_subgoal: str
     actions: List[str]
+    completed_milestone: str = ""
+    lesson: str = ""
     is_stuck: bool = False
+
+    @property
+    def notes(self) -> str:
+        return f"[{self.location}] {self.current_subgoal}"
 
 
 @dataclass
 class AgentMemory:
-    notes: str = "Khám phá thế giới Pokémon và tìm đường đi tiếp."
+    grand_goal: str = DEFAULT_GAME_GOAL
+    location: str = "Khởi động game"
+    current_subgoal: str = "Vào game và bắt đầu cuộc phiêu lưu."
+    completed_milestones: List[str] = field(default_factory=list)
+    lessons: List[str] = field(default_factory=list)
+    episodes: List[Dict[str, Any]] = field(default_factory=list)
     history: List[str] = field(default_factory=list)
+    step_count: int = 0
     last_frame_hash: str = ""
     stuck_count: int = 0
 
+    @property
+    def notes(self) -> str:
+        return f"[{self.location}] {self.current_subgoal}"
+
     def to_dict(self) -> dict:
         return {
-            "notes": self.notes,
+            "grand_goal": self.grand_goal,
+            "location": self.location,
+            "current_subgoal": self.current_subgoal,
+            "completed_milestones": self.completed_milestones,
+            "lessons": self.lessons,
+            "episodes": self.episodes,
             "history": self.history,
+            "step_count": self.step_count,
             "stuck_count": self.stuck_count,
         }
 
     @classmethod
-    def from_dict(cls, data: dict) -> "AgentMemory":
+    def from_dict(cls, data: dict, default_goal: str = DEFAULT_GAME_GOAL) -> "AgentMemory":
         return cls(
-            notes=data.get("notes", "Khám phá thế giới Pokémon."),
-            history=data.get("history", []),
+            grand_goal=str(data.get("grand_goal") or default_goal),
+            location=str(data.get("location") or "Đang khám phá"),
+            current_subgoal=str(
+                data.get("current_subgoal")
+                or data.get("notes")
+                or "Tiếp tục hành trình trong game."
+            ),
+            completed_milestones=list(data.get("completed_milestones", []))[-12:],
+            lessons=list(data.get("lessons", []))[-5:],
+            episodes=list(data.get("episodes", []))[-5:],
+            history=list(data.get("history", []))[-16:],
+            step_count=int(data.get("step_count", 0)),
             stuck_count=int(data.get("stuck_count", 0)),
         )
 
@@ -65,42 +113,112 @@ def _compute_frame_hash(image: Image.Image) -> str:
     return hashlib.md5(tiny.tobytes()).hexdigest()
 
 
-def _parse_decision_json(raw_text: str, fallback_notes: str) -> AgentDecision:
-    """Extract JSON from model output and sanitize button names."""
+def _sanitize_actions(raw_actions: Any) -> List[str]:
+    if not isinstance(raw_actions, list):
+        return ["A"]
+    actions = [
+        str(btn).strip().upper()
+        for btn in raw_actions
+        if str(btn).strip().upper() in VALID_BUTTONS
+    ][:5]
+    return actions or ["A"]
+
+
+def _parse_decision_json(
+    raw_text: str,
+    fallback_location: str,
+    fallback_subgoal: str,
+) -> AgentDecision:
+    """Extract structured JSON decision from LLM output safely."""
     match = re.search(r"\{.*\}", raw_text, re.DOTALL)
     if match:
         try:
             data = json.loads(match.group(0))
             thought = str(data.get("thought", "")).strip()
-            notes = str(data.get("notes", fallback_notes)).strip()
-            raw_actions = data.get("actions", ["A"])
-            if not isinstance(raw_actions, list):
-                raw_actions = ["A"]
-            actions = [
-                str(btn).strip().upper()
-                for btn in raw_actions
-                if str(btn).strip().upper() in VALID_BUTTONS
-            ][:5]
-            if not actions:
-                actions = ["A"]
+            location = str(data.get("location", "")).strip() or fallback_location
+            subgoal = (
+                str(data.get("current_subgoal") or data.get("notes") or "").strip()
+                or fallback_subgoal
+            )
+            milestone = str(data.get("completed_milestone", "")).strip()
+            lesson = str(data.get("lesson", "")).strip()
+            actions = _sanitize_actions(data.get("actions", ["A"]))
             if not thought:
                 thought = "Để xem bước tiếp theo nên đi đâu nào..."
-            return AgentDecision(thought=thought, notes=notes or fallback_notes, actions=actions)
+            return AgentDecision(
+                thought=thought,
+                location=location,
+                current_subgoal=subgoal,
+                actions=actions,
+                completed_milestone=milestone,
+                lesson=lesson,
+            )
         except json.JSONDecodeError:
             pass
 
     return AgentDecision(
         thought="Ủa não hơi lag xíu, thử bấm A xem có gì xảy ra không!",
-        notes=fallback_notes,
+        location=fallback_location,
+        current_subgoal=fallback_subgoal,
         actions=["A"],
     )
 
 
-class BaseGameAgent:
-    """Shared memory, anti-stuck tracking, and prompt formatting."""
+def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
+    """Build a structured 3-tier memory prompt for the Vision-LLM."""
+    milestones_str = (
+        "\n".join(f"  - {m}" for m in memory.completed_milestones[-8:])
+        if memory.completed_milestones
+        else "  - (Chưa có)"
+    )
+    lessons_str = (
+        "\n".join(f"  - {l}" for l in memory.lessons[-5:])
+        if memory.lessons
+        else "  - (Chưa có)"
+    )
+    if memory.episodes:
+        ep_lines = []
+        for ep in memory.episodes[-5:]:
+            acts = ",".join(ep.get("actions", []))
+            outcome = ep.get("outcome", "ok")
+            ep_lines.append(
+                f"  #{ep.get('step', '?')} [{ep.get('location', '?')}] "
+                f"Nút=[{acts}] ({outcome}) | Nghĩ: {ep.get('thought', '')}"
+            )
+        episodes_str = "\n".join(ep_lines)
+    else:
+        episodes_str = "  - (Lượt đầu tiên)"
 
-    def __init__(self, anti_stuck_threshold: int = 3, max_history: int = 8) -> None:
-        self.memory = AgentMemory()
+    stuck_hint = (
+        f"\n⚠️ CẢNH BÁO KẸT ĐƯỜNG ({memory.stuck_count} lượt màn hình không đổi): "
+        "KHÔNG lặp lại hướng/nút vừa bấm! Hãy đổi hướng khác, hoặc bấm B / START để thoát menu."
+        if is_stuck
+        else ""
+    )
+
+    return (
+        f"=== SỔ TAY HÀNH TRÌNH (Lượt #{memory.step_count + 1}) ===\n"
+        f"Mục tiêu hoàn thành game: {memory.grand_goal}\n"
+        f"Vị trí gần nhất: {memory.location}\n"
+        f"Mục tiêu trước mắt: {memory.current_subgoal}\n"
+        f"Cột mốc đã hoàn thành:\n{milestones_str}\n"
+        f"Bài học/chướng ngại đã ghi nhận:\n{lessons_str}\n"
+        f"5 lượt gần nhất:\n{episodes_str}"
+        f"{stuck_hint}\n\n"
+        "Hãy quan sát ảnh màn hình hiện tại và trả về JSON quyết định bước tiếp theo."
+    )
+
+
+class BaseGameAgent:
+    """Shared 3-tier memory, anti-stuck tracking, and prompt formatting."""
+
+    def __init__(
+        self,
+        game_goal: str = DEFAULT_GAME_GOAL,
+        anti_stuck_threshold: int = 3,
+        max_history: int = 8,
+    ) -> None:
+        self.memory = AgentMemory(grand_goal=game_goal)
         self.anti_stuck_threshold = anti_stuck_threshold
         self.max_history = max_history
 
@@ -114,22 +232,35 @@ class BaseGameAgent:
         return self.memory.stuck_count >= self.anti_stuck_threshold
 
     def build_user_prompt(self, is_stuck: bool) -> str:
-        recent = " -> ".join(self.memory.history[-self.max_history:]) or "Chưa có"
-        stuck_hint = (
-            "\nCẢNH BÁO KẸT ĐƯỜNG: Màn hình không đổi nhiều lượt rồi! "
-            "Hãy đổi hướng đi khác hoặc bấm B / START để thoát menu."
-            if is_stuck
-            else ""
-        )
-        return (
-            f"Mục tiêu hiện tại: {self.memory.notes}\n"
-            f"Các bước vừa đi: {recent}"
-            f"{stuck_hint}\n"
-            "Hãy nhìn ảnh màn hình game và trả về JSON quyết định tiếp theo."
-        )
+        return format_memory_prompt(self.memory, is_stuck)
 
     def record_decision(self, decision: AgentDecision) -> None:
-        self.memory.notes = decision.notes
+        self.memory.step_count += 1
+        self.memory.location = decision.location
+        self.memory.current_subgoal = decision.current_subgoal
+
+        if (
+            decision.completed_milestone
+            and decision.completed_milestone not in self.memory.completed_milestones
+        ):
+            self.memory.completed_milestones.append(decision.completed_milestone)
+            self.memory.completed_milestones = self.memory.completed_milestones[-12:]
+
+        if decision.lesson and decision.lesson not in self.memory.lessons:
+            self.memory.lessons.append(decision.lesson)
+            self.memory.lessons = self.memory.lessons[-5:]
+
+        self.memory.episodes.append(
+            {
+                "step": self.memory.step_count,
+                "location": decision.location,
+                "actions": decision.actions,
+                "thought": decision.thought[:90],
+                "outcome": "stuck" if decision.is_stuck else "moved",
+            }
+        )
+        self.memory.episodes = self.memory.episodes[-5:]
+
         self.memory.history.extend(decision.actions)
         self.memory.history = self.memory.history[-self.max_history * 2:]
 
@@ -152,13 +283,17 @@ class MockAIAgent(BaseGameAgent):
         if is_stuck:
             actions = [random.choice(["LEFT", "RIGHT", "B"])]
             thought = "Ôi kẹt tường rồi! Để mình quay xe đi hướng khác thử."
+            lesson = "Hướng vừa rồi bị kẹt, cần rẽ sang hướng khác."
         else:
             actions = random.choices(["UP", "DOWN", "LEFT", "RIGHT", "A"], k=3)
             thought = random.choice(self._SAMPLE_THOUGHTS)
+            lesson = ""
         decision = AgentDecision(
             thought=thought,
-            notes=self.memory.notes,
+            location=self.memory.location,
+            current_subgoal=self.memory.current_subgoal,
             actions=actions,
+            lesson=lesson,
             is_stuck=is_stuck,
         )
         self.record_decision(decision)
@@ -171,10 +306,15 @@ class QwenVLGameAgent(BaseGameAgent):
     def __init__(
         self,
         model_id: str = "Qwen/Qwen2.5-VL-7B-Instruct",
+        game_goal: str = DEFAULT_GAME_GOAL,
         anti_stuck_threshold: int = 3,
         max_history: int = 8,
     ) -> None:
-        super().__init__(anti_stuck_threshold=anti_stuck_threshold, max_history=max_history)
+        super().__init__(
+            game_goal=game_goal,
+            anti_stuck_threshold=anti_stuck_threshold,
+            max_history=max_history,
+        )
         import torch
         from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
 
@@ -225,9 +365,9 @@ class QwenVLGameAgent(BaseGameAgent):
         with torch.no_grad():
             generated_ids = self.model.generate(
                 **inputs,
-                max_new_tokens=180,
+                max_new_tokens=240,
                 do_sample=True,
-                temperature=0.7,
+                temperature=0.65,
             )
 
         trimmed = [
@@ -238,7 +378,11 @@ class QwenVLGameAgent(BaseGameAgent):
             trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
         )[0]
 
-        decision = _parse_decision_json(raw_output, self.memory.notes)
+        decision = _parse_decision_json(
+            raw_output,
+            fallback_location=self.memory.location,
+            fallback_subgoal=self.memory.current_subgoal,
+        )
         decision.is_stuck = is_stuck
         self.record_decision(decision)
         return decision
@@ -250,11 +394,16 @@ class RemoteColabAgent(BaseGameAgent):
     def __init__(
         self,
         api_url: str,
+        game_goal: str = DEFAULT_GAME_GOAL,
         anti_stuck_threshold: int = 3,
         max_history: int = 8,
-        timeout: int = 25,
+        timeout: int = 30,
     ) -> None:
-        super().__init__(anti_stuck_threshold=anti_stuck_threshold, max_history=max_history)
+        super().__init__(
+            game_goal=game_goal,
+            anti_stuck_threshold=anti_stuck_threshold,
+            max_history=max_history,
+        )
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
 
@@ -268,30 +417,37 @@ class RemoteColabAgent(BaseGameAgent):
 
         payload = {
             "image_b64": img_b64,
-            "notes": self.memory.notes,
-            "history": self.memory.history[-self.max_history:],
+            "grand_goal": self.memory.grand_goal,
+            "location": self.memory.location,
+            "current_subgoal": self.memory.current_subgoal,
+            "completed_milestones": self.memory.completed_milestones,
+            "lessons": self.memory.lessons,
+            "episodes": self.memory.episodes,
+            "step_count": self.memory.step_count,
+            "stuck_count": self.memory.stuck_count,
             "is_stuck": is_stuck,
         }
         try:
             resp = requests.post(f"{self.api_url}/decide", json=payload, timeout=self.timeout)
             resp.raise_for_status()
             data = resp.json()
-            actions = [
-                str(btn).strip().upper()
-                for btn in data.get("actions", ["A"])
-                if str(btn).strip().upper() in VALID_BUTTONS
-            ][:5] or ["A"]
             decision = AgentDecision(
                 thought=str(data.get("thought") or "Đang suy nghĩ nước đi tiếp theo..."),
-                notes=str(data.get("notes") or self.memory.notes),
-                actions=actions,
+                location=str(data.get("location") or self.memory.location),
+                current_subgoal=str(
+                    data.get("current_subgoal") or data.get("notes") or self.memory.current_subgoal
+                ),
+                actions=_sanitize_actions(data.get("actions", ["A"])),
+                completed_milestone=str(data.get("completed_milestone", "")).strip(),
+                lesson=str(data.get("lesson", "")).strip(),
                 is_stuck=is_stuck,
             )
         except Exception as exc:
             print(f"[RemoteColabAgent] Request failed ({exc}), using fallback action.")
             decision = AgentDecision(
                 thought="Mạng nối tới Colab hơi lag xíu, mình thử bấm A xem sao!",
-                notes=self.memory.notes,
+                location=self.memory.location,
+                current_subgoal=self.memory.current_subgoal,
                 actions=["A"],
                 is_stuck=is_stuck,
             )

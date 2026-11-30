@@ -4,13 +4,13 @@ import base64
 import io
 import os
 import threading
-from typing import List
+from typing import Any, Dict, List
 from fastapi import FastAPI
 from PIL import Image
 from pydantic import BaseModel
 import uvicorn
 
-from src.agent import QwenVLGameAgent
+from src.agent import DEFAULT_GAME_GOAL, QwenVLGameAgent
 
 app = FastAPI(title="AI Live - Colab Vision-LLM Server")
 _agent: QwenVLGameAgent | None = None
@@ -20,8 +20,14 @@ _loading = True
 
 class DecideRequest(BaseModel):
     image_b64: str
-    notes: str = "Khám phá thế giới Pokémon."
-    history: List[str] = []
+    grand_goal: str = DEFAULT_GAME_GOAL
+    location: str = "Khởi động game"
+    current_subgoal: str = "Vào game và bắt đầu cuộc phiêu lưu."
+    completed_milestones: List[str] = []
+    lessons: List[str] = []
+    episodes: List[Dict[str, Any]] = []
+    step_count: int = 0
+    stuck_count: int = 0
     is_stuck: bool = False
 
 
@@ -59,26 +65,42 @@ def decide(req: DecideRequest) -> dict:
     if _load_error:
         return {
             "thought": f"Lỗi model trên Colab: {_load_error[:80]}",
-            "notes": req.notes,
+            "location": req.location,
+            "current_subgoal": req.current_subgoal,
+            "completed_milestone": "",
+            "lesson": "",
             "actions": ["A"],
         }
     if _loading or _agent is None:
         return {
             "thought": "Não AI trên Colab đang tải vào GPU, đợi 1-2 phút nha!",
-            "notes": req.notes,
+            "location": req.location,
+            "current_subgoal": req.current_subgoal,
+            "completed_milestone": "",
+            "lesson": "",
             "actions": ["A"],
         }
 
     raw = base64.b64decode(req.image_b64)
     img = Image.open(io.BytesIO(raw)).convert("RGB")
-    _agent.memory.notes = req.notes
-    _agent.memory.history = list(req.history)
-    _agent.memory.stuck_count = _agent.anti_stuck_threshold if req.is_stuck else 0
+
+    # Sync 3-tier memory from Windows client before inference
+    _agent.memory.grand_goal = req.grand_goal
+    _agent.memory.location = req.location
+    _agent.memory.current_subgoal = req.current_subgoal
+    _agent.memory.completed_milestones = list(req.completed_milestones)
+    _agent.memory.lessons = list(req.lessons)
+    _agent.memory.episodes = list(req.episodes)
+    _agent.memory.step_count = req.step_count
+    _agent.memory.stuck_count = req.stuck_count
 
     decision = _agent.decide(img)
     return {
         "thought": decision.thought,
-        "notes": decision.notes,
+        "location": decision.location,
+        "current_subgoal": decision.current_subgoal,
+        "completed_milestone": decision.completed_milestone,
+        "lesson": decision.lesson,
         "actions": decision.actions,
     }
 

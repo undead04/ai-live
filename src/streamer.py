@@ -1,4 +1,4 @@
-"""Cross-platform FFmpeg RTMP & MP4 streamer using stdin (video) + async TCP (audio)."""
+"""Cross-platform FFmpeg RTMP & MP4 streamer using stdin (video) + local TCP (audio)."""
 
 import queue
 import shutil
@@ -22,7 +22,7 @@ def _find_ffmpeg() -> str:
     except ImportError as exc:
         raise FileNotFoundError(
             "ffmpeg not found in PATH and imageio-ffmpeg is not installed. "
-            "Run `uv sync` or install FFmpeg."
+            "Run `pip install imageio-ffmpeg` or install FFmpeg."
         ) from exc
 
 
@@ -41,7 +41,6 @@ class FFmpegStreamer:
     def start(self) -> None:
         ffmpeg_exe = _find_ffmpeg()
 
-        # Local TCP socket for audio works identically on Windows & Linux without pass_fds
         self._audio_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._audio_srv.bind(("127.0.0.1", 0))
         self._audio_srv.listen(1)
@@ -63,10 +62,6 @@ class FFmpegStreamer:
             finally:
                 if self._audio_conn is not None:
                     try:
-                        self._audio_conn.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-                    try:
                         self._audio_conn.close()
                     except OSError:
                         pass
@@ -86,18 +81,14 @@ class FFmpegStreamer:
             ffmpeg_exe,
             "-y",
             "-loglevel", "warning",
-            # Video input from stdin (no probing needed for rawvideo)
-            "-probesize", "32",
-            "-analyzeduration", "0",
+            # Video input from stdin
             "-f", "rawvideo",
             "-vcodec", "rawvideo",
             "-pix_fmt", "rgb24",
             "-s", f"{self.config.width}x{self.config.height}",
             "-r", str(self.config.fps),
             "-i", "pipe:0",
-            # Audio input from local TCP socket (no probing needed for raw PCM)
-            "-probesize", "32",
-            "-analyzeduration", "0",
+            # Audio input from local TCP socket
             "-f", "s16le",
             "-acodec", "pcm_s16le",
             "-ar", str(self.config.audio_sample_rate),
@@ -117,7 +108,7 @@ class FFmpegStreamer:
             *output_flags,
         ]
 
-        self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, bufsize=0)
 
     def write_frame(self, rgb_bytes: bytes, audio_pcm: Optional[np.ndarray] = None) -> None:
         if not self._proc or not self._proc.stdin:
@@ -128,7 +119,6 @@ class FFmpegStreamer:
         else:
             pcm = self._normalize_audio(audio_pcm)
 
-        # Enqueue audio before blocking on stdin.write so FFmpeg never stalls waiting on TCP
         try:
             self._audio_queue.put_nowait(pcm.tobytes())
         except queue.Full:
@@ -140,9 +130,7 @@ class FFmpegStreamer:
         arr = np.asarray(audio_pcm)
         if arr.ndim == 1:
             arr = np.stack([arr, arr], axis=-1)
-        if arr.dtype == np.int8:
-            arr = arr.astype(np.int16) * 256
-        elif arr.dtype != np.int16:
+        if arr.dtype != np.int16:
             arr = np.clip(arr, -32768, 32767).astype(np.int16)
 
         target_len = self._samples_per_frame
@@ -154,17 +142,18 @@ class FFmpegStreamer:
         return arr
 
     def stop(self) -> None:
+        try:
+            self._audio_queue.put_nowait(None)
+        except queue.Full:
+            pass
         if self._proc and self._proc.stdin:
             try:
                 self._proc.stdin.close()
             except OSError:
                 pass
-        try:
-            self._audio_queue.put(None, timeout=1)
-        except queue.Full:
-            pass
         if self._audio_thread is not None:
             self._audio_thread.join(timeout=3)
+            self._audio_thread = None
         if self._audio_srv is not None:
             try:
                 self._audio_srv.close()
@@ -176,5 +165,4 @@ class FFmpegStreamer:
                 self._proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
-                self._proc.wait()
             self._proc = None

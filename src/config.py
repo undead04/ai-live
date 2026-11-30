@@ -37,6 +37,13 @@ class StreamConfig:
     # AI Agent settings
     colab_api_url: str = field(default_factory=lambda: os.getenv("COLAB_API_URL", ""))
     model_id: str = field(default_factory=lambda: os.getenv("AI_MODEL_ID", "Qwen/Qwen2.5-VL-7B-Instruct"))
+    game_goal: str = field(
+        default_factory=lambda: os.getenv(
+            "GAME_GOAL",
+            "Khám phá thế giới Pokémon, nhận Pokémon khởi đầu, luyện cấp, "
+            "thu thập 8 Huy hiệu Gym và vô địch Liên đoàn Pokémon.",
+        )
+    )
     use_mock_ai: bool = field(default_factory=lambda: os.getenv("USE_MOCK_AI", "0") == "1")
     think_interval_frames: int = 90  # ~3 seconds at 30fps between AI decisions
     action_hold_frames: int = 8      # Hold each GameBoy button for ~0.26s

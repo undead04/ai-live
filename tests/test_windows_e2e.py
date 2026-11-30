@@ -6,6 +6,8 @@ import os
 import shutil
 import tempfile
 import threading
+import time
+import requests
 
 from src.agent import AgentMemory, build_system_prompt, format_memory_prompt
 from src.knowledge import SelfLearningKnowledgeBase
@@ -118,17 +120,33 @@ def main() -> None:
         os.environ["SAVE_STATE_PATH"] = state_path
         os.environ["AI_MEMORY_PATH"] = mem_path
         os.environ["AI_KNOWLEDGE_DB_PATH"] = kb_path
-        os.environ["STREAM_MODE"] = "dry_run"
+        os.environ["STREAM_MODE"] = "preview"
         os.environ["USE_MOCK_AI"] = "0"
         os.environ["COLAB_API_URL"] = f"http://127.0.0.1:{port}"
         os.environ["ENABLE_PREVIEW"] = "1"
         os.environ["PREVIEW_PORT"] = "18080"
 
-        run(max_seconds=4)
+        preview_bytes = bytearray()
 
-        assert os.path.exists(mp4_path), "preview.mp4 was not created!"
-        mp4_size = os.path.getsize(mp4_path)
-        assert mp4_size > 10_000, f"preview.mp4 is too small ({mp4_size} bytes)"
+        def grab_preview_frame() -> None:
+            for _ in range(25):
+                try:
+                    with requests.get("http://127.0.0.1:18080/stream.mjpg", stream=True, timeout=2) as r:
+                        for chunk in r.iter_content(chunk_size=4096):
+                            preview_bytes.extend(chunk)
+                            if b"\xff\xd8" in preview_bytes and b"\xff\xd9" in preview_bytes:
+                                return
+                except Exception:
+                    time.sleep(0.15)
+
+        grabber = threading.Thread(target=grab_preview_frame, daemon=True)
+        grabber.start()
+
+        run(max_seconds=3)
+        grabber.join(timeout=2)
+
+        assert not os.path.exists(mp4_path), "MP4 should not be created in preview mode!"
+        assert b"\xff\xd8" in preview_bytes and b"\xff\xd9" in preview_bytes, "Did not receive JPEG frame from live preview!"
         assert os.path.exists(state_path), "latest.state was not created!"
         assert os.path.exists(mem_path), "memory.json was not created!"
 
@@ -148,7 +166,7 @@ def main() -> None:
             kb.close()
 
         print(
-            f"E2E PASS: mp4={mp4_size} bytes, loc='{mem['location']}', "
+            f"E2E PASS: mode=preview (no mp4), preview_jpeg={len(preview_bytes)} bytes, loc='{mem['location']}', "
             f"subgoal='{mem['current_subgoal']}', milestones={mem['completed_milestones']}, "
             f"episodes={len(mem['episodes'])}, kb_facts={kb_facts}"
         )

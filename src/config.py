@@ -54,8 +54,8 @@ class StreamConfig:
     auto_save_interval_sec: int = 180  # Save game + memory every 3 minutes
     max_history_items: int = 8
 
-    # Stream mode: "rtmp" for YouTube Live, "dry_run" for local MP4 test
-    mode: str = field(default_factory=lambda: os.getenv("STREAM_MODE", "dry_run"))
+    # Stream mode: "preview" (live web preview only, no FFmpeg/MP4), "rtmp" (YouTube Live), "dry_run" (MP4)
+    mode: str = field(default_factory=lambda: os.getenv("STREAM_MODE", "preview"))
 
     # Live MJPEG preview server (viewable in browser at http://localhost:8080)
     enable_preview: bool = field(default_factory=lambda: os.getenv("ENABLE_PREVIEW", "1") == "1")

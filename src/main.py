@@ -93,11 +93,16 @@ def run(max_seconds: Optional[int] = None) -> None:
     renderer = StreamRenderer(config.width, config.height)
     renderer.set_thought("Xin chào mọi người! Hôm nay mình sẽ tự chơi Pokémon nha!")
     preview: Optional[LivePreviewServer] = None
-    if config.enable_preview:
+    if config.enable_preview or config.mode == "preview":
         preview = LivePreviewServer(config.width, config.height, port=config.preview_port)
         preview.start()
-    streamer = FFmpegStreamer(config)
-    streamer.start()
+
+    streamer: Optional[FFmpegStreamer] = None
+    if config.mode in ("rtmp", "dry_run"):
+        streamer = FFmpegStreamer(config)
+        streamer.start()
+    elif config.mode != "preview":
+        raise ValueError(f"Unknown STREAM_MODE '{config.mode}'. Use 'preview', 'rtmp', or 'dry_run'.")
 
     action_queue: Deque[str] = deque()
     recent_actions: list[str] = list(agent.memory.history)
@@ -184,7 +189,8 @@ def run(max_seconds: Optional[int] = None) -> None:
                 status_label=status,
                 is_stuck=is_stuck,
             )
-            streamer.write_frame(rgb_bytes, audio_pcm)
+            if streamer is not None:
+                streamer.write_frame(rgb_bytes, audio_pcm)
             if preview is not None and frame_count % 2 == 0:
                 preview.update_frame(rgb_bytes)
 
@@ -203,7 +209,8 @@ def run(max_seconds: Optional[int] = None) -> None:
         kb.close()
         if preview is not None:
             preview.stop()
-        streamer.stop()
+        if streamer is not None:
+            streamer.stop()
         emu.close()
         print("[Stream] Stopped cleanly.")
 

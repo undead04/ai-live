@@ -167,9 +167,13 @@ def run(max_seconds: Optional[int] = None) -> None:
                 threading.Thread(target=think_worker, args=(game_img,), daemon=True).start()
 
             status = "THINKING" if currently_thinking else "PLAYING"
+            milestones_done = len(agent.memory.completed_milestones)
+            goal_summary = f"[{agent.memory.location}] {agent.memory.current_subgoal}"
+            if milestones_done > 0:
+                goal_summary += f" • Cột mốc: {milestones_done}"
             rgb_bytes = renderer.render(
                 game_frame=game_img,
-                notes=agent.memory.notes,
+                notes=goal_summary,
                 recent_actions=recent_actions,
                 status_label=status,
                 is_stuck=is_stuck,

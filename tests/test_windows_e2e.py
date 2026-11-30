@@ -44,9 +44,13 @@ def start_mock_colab_server() -> tuple[HTTPServer, int]:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             assert "image_b64" in body and len(body["image_b64"]) > 100
+            assert "grand_goal" in body and "episodes" in body
             resp = {
                 "thought": "Test thành công trên Windows! Đang kết nối giả lập với Colab AI Server.",
-                "notes": "Kiểm tra hệ thống Windows + Colab API",
+                "location": "Phòng khởi đầu",
+                "current_subgoal": "Đi xuống cầu thang tìm Pokémon khởi đầu",
+                "completed_milestone": "Khởi động game thành công",
+                "lesson": "Bấm A để bỏ qua hộp thoại intro",
                 "actions": ["UP", "A", "RIGHT"],
             }
             data = json.dumps(resp).encode("utf-8")
@@ -95,7 +99,14 @@ def main() -> None:
 
         with open(mem_path, "r", encoding="utf-8") as f:
             mem = json.load(f)
-        print(f"E2E PASS: mp4={mp4_size} bytes, notes='{mem['notes']}', actions={mem['history']}")
+        assert mem["location"] == "Phòng khởi đầu"
+        assert "Khởi động game thành công" in mem["completed_milestones"]
+        assert len(mem["episodes"]) >= 1
+        print(
+            f"E2E PASS: mp4={mp4_size} bytes, loc='{mem['location']}', "
+            f"subgoal='{mem['current_subgoal']}', milestones={mem['completed_milestones']}, "
+            f"episodes={len(mem['episodes'])}"
+        )
     finally:
         srv.shutdown()
         srv.server_close()

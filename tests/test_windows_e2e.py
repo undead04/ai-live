@@ -1,4 +1,4 @@
-"""End-to-end Windows integration test: PyBoy + RemoteColabAgent (mock HTTP) + Renderer + Preview + FFmpeg MP4."""
+"""End-to-end Windows integration test covering System 1/2, Smart Delta, Tabu Mask, Novelty, and PyBoy."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -8,17 +8,32 @@ import tempfile
 import threading
 import time
 import requests
+from PIL import Image, ImageDraw
 
 from src.agent import (
     AgentDecision,
     AgentMemory,
     BaseGameAgent,
+    MockAIAgent,
+    VLLMOpenAIGameAgent,
+    _parse_decision_json,
+    _sanitize_actions,
+    append_session_turn,
+    build_chat_messages,
     build_system_prompt,
+    choose_model_route,
     format_memory_prompt,
 )
 from src.knowledge import SelfLearningKnowledgeBase
 from src.main import run
-from src.vision import classify_visual_delta, prepare_ai_vision_frame
+from src.vision import (
+    analyze_visual_delta,
+    classify_visual_delta,
+    compute_state_hash,
+    detect_dialog_box_heuristic,
+    hamming_distance,
+    prepare_ai_vision_frame,
+)
 
 # Official Nintendo GameBoy boot logo bytes (required by PyBoy header check)
 _NINTENDO_LOGO = bytes([
@@ -31,19 +46,27 @@ _NINTENDO_LOGO = bytes([
 def build_minimal_gb_rom(path: str) -> None:
     """Create a valid 32KB GameBoy ROM that loops cleanly."""
     rom = bytearray(32768)
-    # 0x0100: NOP; JR -2 (infinite loop)
     rom[0x0100:0x0104] = bytes([0x00, 0x18, 0xFE, 0x00])
-    # 0x0104..0x0133: Nintendo logo
     rom[0x0104:0x0134] = _NINTENDO_LOGO
-    # Title
     rom[0x0134:0x013B] = b"AILIVE\x00"
-    # Header checksum at 0x014D: x = 0; for i in 0x0134..0x014C: x = (x - rom[i] - 1) & 0xFF
     chk = 0
     for i in range(0x0134, 0x014D):
         chk = (chk - rom[i] - 1) & 0xFF
     rom[0x014D] = chk
     with open(path, "wb") as f:
         f.write(rom)
+
+
+def _make_dialog_frame() -> Image.Image:
+    """Create a synthetic 160x144 GB frame with a classic bottom white dialog box."""
+    img = Image.new("RGB", (160, 144), (50, 90, 50))
+    draw = ImageDraw.Draw(img)
+    # Dark border line at ~68% height
+    draw.rectangle([4, 98, 155, 141], fill=(245, 245, 245), outline=(15, 15, 15), width=2)
+    # Simulated dark text lines inside box
+    draw.rectangle([14, 110, 130, 116], fill=(20, 20, 20))
+    draw.rectangle([14, 124, 110, 130], fill=(20, 20, 20))
+    return img
 
 
 def start_mock_colab_server() -> tuple[HTTPServer, int]:
@@ -55,16 +78,35 @@ def start_mock_colab_server() -> tuple[HTTPServer, int]:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             assert "image_b64" in body and len(body["image_b64"]) > 100
-            assert "grand_goal" in body and "episodes" in body
-            assert "retrieved_knowledge" in body
-            assert "last_outcome" in body and "last_diff_pct" in body
+            assert body.get("needs_frame_prep") is True
+            for key in (
+                "grand_goal",
+                "episodes",
+                "retrieved_knowledge",
+                "last_outcome",
+                "last_diff_pct",
+                "screen_type",
+                "session_id",
+                "session_turns",
+                "session_summary",
+                "state_hash",
+                "visit_count",
+                "changed_cells",
+                "blocked_actions",
+                "untried_buttons",
+            ):
+                assert key in body, f"Missing payload key: {key}"
+
             resp = {
+                "screen_type": "overworld",
                 "thought": "Test thành công trên Windows! Đang kết nối giả lập với Colab AI Server.",
                 "location": "Phòng khởi đầu",
                 "current_subgoal": "Đi xuống cầu thang tìm Pokémon khởi đầu",
                 "completed_milestone": "Khởi động game thành công",
                 "lesson": "Bấm A để bỏ qua hộp thoại intro",
-                "actions": ["UP", "A", "RIGHT"],
+                "actions": ["UP*2", "A", "RIGHT"],
+                "model_tier": "fast",
+                "used_thinking": False,
             }
             data = json.dumps(resp).encode("utf-8")
             self.send_response(200)
@@ -100,6 +142,10 @@ def test_context_budget() -> None:
             }
             for i in range(15)
         ],
+        last_visit_count=6,
+        last_changed_cells=["B2", "C2"],
+        blocked_actions_here=["LEFT", "UP", "A"],
+        untried_buttons_here=["START", "B", "DOWN"],
         step_count=99,
         stuck_count=3,
     )
@@ -107,38 +153,73 @@ def test_context_budget() -> None:
     user_prompt = format_memory_prompt(mem, is_stuck=True)
     assert mem.grand_goal in sys_prompt
     assert mem.grand_goal not in user_prompt
+    assert "ĐÃ THỬ VÔ ÍCH" in user_prompt and "Nút CHƯA THỬ" in user_prompt
     assert len(user_prompt) < 1600, f"User prompt too large: {len(user_prompt)} chars"
     print(f"CONTEXT BUDGET PASS: user_prompt={len(user_prompt)} chars, sys_prompt={len(sys_prompt)} chars")
 
 
 def test_vision_delta_and_grid() -> None:
-    """Verify visual delta classification and 2x NEAREST upscaling + 3x3 grid."""
-    from PIL import Image
-
+    """Verify dHash, smart visual delta with noise subtraction, dialog heuristic, and 3x3 grid."""
     img1 = Image.new("RGB", (160, 144), (20, 40, 60))
     img2 = img1.copy()
     assert classify_visual_delta(None, img1)[0] == "initial"
     assert classify_visual_delta(img1, img2)[0] == "blocked"
 
-    # Modify a 20x20 sprite patch (~8% of area) -> moved
+    # dHash & Hamming
+    h1 = compute_state_hash(img1)
+    assert len(h1) == 16 and hamming_distance(h1, h1) == 0
+
+    # Micro change (~1.0% pixel area, like naming cursor / letter typed)
+    img_micro = img1.copy()
+    for x in range(10, 26):
+        for y in range(100, 114):
+            img_micro.putpixel((x, y), (240, 240, 240))
+    micro_delta = analyze_visual_delta(img1, img_micro, idle_noise=0.0)
+    assert micro_delta.outcome == "micro_change", micro_delta
+    assert "A3" in micro_delta.changed_cells, micro_delta.changed_cells
+
+    # Idle noise subtraction turns background animation noise into blocked
+    noisy_blocked = analyze_visual_delta(img1, img_micro, idle_noise=0.014)
+    assert noisy_blocked.outcome == "blocked", noisy_blocked
+
+    # Modify > 5% -> moved
     for x in range(10, 45):
         for y in range(10, 45):
             img2.putpixel((x, y), (240, 240, 240))
     outcome, ratio = classify_visual_delta(img1, img2)
     assert outcome == "moved", (outcome, ratio)
+    assert analyze_visual_delta(img1, img2).outcome == "moved"
 
-    # Modify > 50% of pixels -> scene_change
+    # Modify > 50% -> scene_change
     img3 = Image.new("RGB", (160, 144), (230, 230, 230))
     outcome3, ratio3 = classify_visual_delta(img1, img3)
     assert outcome3 == "scene_change", (outcome3, ratio3)
+    assert analyze_visual_delta(img1, img3).outcome == "scene_change"
+
+    # Dialog heuristic
+    assert detect_dialog_box_heuristic(_make_dialog_frame()) is True
+    assert detect_dialog_box_heuristic(img1) is False
 
     gridded = prepare_ai_vision_frame(img1, draw_grid=True)
     assert gridded.size == (320, 288)
-    print(f"VISION DELTA & GRID PASS: moved={ratio:.2f}, scene_change={ratio3:.2f}, grid_size={gridded.size}")
+    print(f"VISION DELTA & GRID PASS: micro={micro_delta.raw_ratio:.3f}, cells={micro_delta.changed_cells}, grid={gridded.size}")
+
+
+def test_macro_actions_and_parsing() -> None:
+    """Verify macro expansion and action-first compact JSON parsing."""
+    expanded = _sanitize_actions(["RIGHT*4", "A*3", "UPx2", "INVALID", "B"])
+    assert expanded == ["RIGHT"] * 4 + ["A"] * 3 + ["UP"] * 2 + ["B"], expanded
+
+    raw = '{"screen_type":"naming","actions":["START","A"],"location":"Đặt tên","subgoal":"Xác nhận tên","milestone":"","lesson":"Bấm START để xong","thought":"Xong tên rồi đi thôi!"}'
+    dec = _parse_decision_json(raw, "Fallback", "Subgoal")
+    assert dec.screen_type == "naming"
+    assert dec.actions == ["START", "A"]
+    assert dec.current_subgoal == "Xác nhận tên"
+    print(f"MACRO & PARSING PASS: expanded={expanded}")
 
 
 def test_anti_stuck_and_dedup() -> None:
-    """Verify near-duplicate lessons, rule scoring, spatial transitions, and stuck override."""
+    """Verify Tabu Mask, Systematic Explorer, Policy Cache, Novelty, self-loop rejection, and contradiction penalty."""
     tmp_db_dir = tempfile.mkdtemp(prefix="ai_live_dedup_")
     try:
         kb = SelfLearningKnowledgeBase(os.path.join(tmp_db_dir, "kb.db"))
@@ -147,12 +228,40 @@ def test_anti_stuck_and_dedup() -> None:
             assert kb.add("Màn hình tiêu đề", "Nhớ đọc tiếp các thông báo quan trọng!", 2) is False
             assert kb.record_rule("Phòng ngủ", "Tìm đường", ["RIGHT", "UP"], "scene_change", "Đi sang phải rồi lên cầu thang", 3) is True
             assert kb.record_transition("Phòng ngủ", "Tầng 1", ["RIGHT", "UP"], 3) is True
+            # Reject self-loop transition
+            assert kb.record_transition("Phòng ngủ", "phòng ngủ", ["A"], 4) is False
+
+            # Contradiction penalty removes wrong blocked rule when action actually works
+            assert kb.record_rule("Bảng chữ", "Đặt tên", ["A"], "blocked", "Bấm A bị chặn, không đổi hình", 5) is True
+            kb.penalize_contradicting_rules("Bảng chữ", ["A"], "micro_change")
+            kb.penalize_contradicting_rules("Bảng chữ", ["A"], "micro_change")
+
+            # Novelty visit count
+            v1, novel1 = kb.record_visit("00ff00ff00ff00ff", "Phòng ngủ", 6)
+            v2, novel2 = kb.record_visit("00ff00ff00ff00ff", "Phòng ngủ", 7)
+            assert (v1, novel1) == (1, True) and (v2, novel2) == (2, False)
+
+            # State-action Tabu & Policy Cache
+            kb.record_state_action("1111222233334444", ["A"], "blocked", "naming", 8)
+            kb.record_state_action("1111222233334444", ["START", "A"], "scene_change", "naming", 9)
+            kb.record_state_action("1111222233334444", ["START", "A"], "scene_change", "naming", 10)
+            summary = kb.get_state_action_summary("1111222233334444")
+            assert "A" in summary["blocked_actions"], summary
+            assert "B" in summary["untried_buttons"], summary
+            assert kb.get_cached_policy("1111222233334444", "naming") == ["START", "A"]
+
+            # Policy invalidation on failure
+            kb.record_state_action("1111222233334444", ["START", "A"], "blocked", "naming", 11)
+            assert kb.get_cached_policy("1111222233334444", "naming") is None
+
+            assert kb.record_reflection("Bảng chữ", "Bấm START rồi A để thoát màn hình đặt tên", 12) is True
             hits = kb.retrieve("Phòng ngủ", "Tìm đường", limit=4)
             assert any("Lối ra [Phòng ngủ] --(RIGHT,UP)--> [Tầng 1]" in h for h in hits), hits
             assert any("CẢNH MỚI" in h for h in hits), hits
         finally:
             kb.close()
 
+        # Overworld stuck override uses directional exploration
         agent = BaseGameAgent(anti_stuck_threshold=2)
         agent.memory.episodes.append({"step": 1, "location": "Phòng", "actions": ["A"], "thought": "t", "outcome": "stuck"})
         stuck_dec = AgentDecision(
@@ -166,15 +275,196 @@ def test_anti_stuck_and_dedup() -> None:
         fixed = agent._apply_anti_stuck_override(stuck_dec)
         assert any(b in {"UP", "DOWN", "LEFT", "RIGHT"} for b in fixed.actions), fixed.actions
         assert fixed.lesson == ""
-        print(f"ANTI-STUCK & DEDUP PASS: override_actions={fixed.actions}, hits={len(hits)}")
+
+        # Naming screen stuck override systematically tries START / B
+        agent.memory.untried_buttons_here = ["UP", "DOWN", "B", "START"]
+        naming_dec = AgentDecision(
+            thought="Gõ tên",
+            location="Đặt tên",
+            current_subgoal="Xong tên",
+            actions=["A"],
+            screen_type="naming",
+            is_stuck=True,
+        )
+        fixed_naming = agent._apply_anti_stuck_override(naming_dec)
+        assert fixed_naming.actions == ["START", "A"], fixed_naming.actions
+
+        print(f"ANTI-STUCK, TABU & NOVELTY PASS: overworld={fixed.actions}, naming={fixed_naming.actions}")
     finally:
         shutil.rmtree(tmp_db_dir, ignore_errors=True)
+
+
+def test_system1_fast_reflex() -> None:
+    """Verify System 1 dialog fast-forward, policy cache hit, and pending observation reuse."""
+    tmp_db_dir = tempfile.mkdtemp(prefix="ai_live_sys1_")
+    try:
+        kb = SelfLearningKnowledgeBase(os.path.join(tmp_db_dir, "kb.db"))
+        try:
+            agent = MockAIAgent(anti_stuck_threshold=2, knowledge_base=kb)
+            frame_a = _make_dialog_frame()
+            frame_b = _make_dialog_frame()
+            # Simulate new dialog text appearing inside the white dialog box
+            ImageDraw.Draw(frame_b).rectangle([14, 110, 135, 132], fill=(245, 245, 245))
+            ImageDraw.Draw(frame_b).rectangle([14, 112, 120, 115], fill=(20, 20, 20))
+            ImageDraw.Draw(frame_b).rectangle([14, 125, 95, 128], fill=(20, 20, 20))
+
+            # Initial turn: System 1 declines, System 2 (MockAIAgent) reuses _pending_observation
+            assert agent.try_fast_reflex(frame_a) is None
+            assert agent._pending_observation is not None
+            dec1 = agent.decide(frame_a)
+            assert agent._pending_observation is None
+            assert dec1.is_fast_reflex is False
+            assert agent.memory.step_count == 1
+
+            # Suppose VLM classified screen as dialog -> System 1 auto-advances on frame_b!
+            agent.memory.screen_type = "dialog"
+            fast_dec = agent.try_fast_reflex(frame_b)
+            assert fast_dec is not None and fast_dec.is_fast_reflex is True
+            assert fast_dec.actions == ["A", "A"]
+            assert agent.memory.step_count == 2
+            print("SYSTEM 1 FAST REFLEX PASS: dialog fast-forward & observation reuse verified")
+        finally:
+            kb.close()
+    finally:
+        shutil.rmtree(tmp_db_dir, ignore_errors=True)
+
+
+def test_dual_model_routing_and_session() -> None:
+    """Verify Qwen3-VL-4B / Qwen3.5 routing, <think> parsing, rolling session compaction, and dual vLLM servers."""
+    mem = AgentMemory()
+    assert choose_model_route(mem, is_stuck=False) == ("fast", False)
+    mem.screen_type = "battle"
+    assert choose_model_route(mem, is_stuck=False) == ("smart", False)
+    assert choose_model_route(mem, is_stuck=True) == ("smart", True)
+    mem.screen_type = "overworld"
+    mem.last_visit_count = 5
+    assert choose_model_route(mem, is_stuck=False) == ("smart", True)
+
+    # Verify <think> stripping
+    raw_think = '<think>\nPhải bấm START để qua màn hình này.\n</think>\n{"screen_type":"naming","actions":["START","A"],"location":"Đặt tên","subgoal":"Xong tên","thought":"Xong rồi!"}'
+    dec_think = _parse_decision_json(raw_think, "Fallback", "Subgoal")
+    assert dec_think.screen_type == "naming" and dec_think.actions == ["START", "A"]
+
+    # Verify rolling session: reflex merging + anchored compaction after >10 turns
+    sess_mem = AgentMemory()
+    append_session_turn(sess_mem, "Dialog 1", '{"actions":["A"]}', tag="reflex")
+    append_session_turn(sess_mem, "Dialog 2", '{"actions":["A"]}', tag="reflex")
+    assert len(sess_mem.session_turns) == 1 and sess_mem.session_turns[0]["count"] == "2"
+
+    for i in range(10):
+        append_session_turn(
+            sess_mem,
+            f"Step {i}",
+            json.dumps({"location": f"Map{i}", "actions": ["RIGHT"]}),
+            tag="llm",
+        )
+    assert len(sess_mem.session_turns) == 4, len(sess_mem.session_turns)
+    assert sess_mem.session_summary != ""
+
+    msgs = build_chat_messages(
+        sess_mem,
+        user_text="Current turn",
+        image_item={"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+        system_as_list=False,
+    )
+    # system + anchor(user+assistant) + 4*2 session turns + 1 current turn = 12 messages
+    assert len(msgs) == 12, len(msgs)
+    image_count = sum(
+        1
+        for m in msgs
+        if isinstance(m.get("content"), list)
+        and any(part.get("type") in ("image", "image_url") for part in m["content"])
+    )
+    assert image_count == 1, image_count
+
+    # Spin up 2 mock OpenAI servers (Fast & Smart) to verify VLLMOpenAIGameAgent routing
+    fast_calls: list[dict] = []
+    smart_calls: list[dict] = []
+
+    def _start_openai_mock(records: list[dict], response_text: str) -> tuple[HTTPServer, int]:
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                records.append(body)
+                payload = json.dumps(
+                    {
+                        "choices": [{"message": {"content": response_text}}],
+                        "usage": {"prompt_tokens": 120, "completion_tokens": 35},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+        s = HTTPServer(("127.0.0.1", 0), H)
+        p = s.server_address[1]
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, p
+
+    s_fast, p_fast = _start_openai_mock(
+        fast_calls,
+        '{"screen_type":"overworld","actions":["RIGHT*2"],"location":"Thị trấn","subgoal":"Đi tới cỏ","thought":"Đi lẹ nè!"}',
+    )
+    s_smart, p_smart = _start_openai_mock(
+        smart_calls,
+        '<think>Chọn chiêu mạnh nhất.</think>{"screen_type":"battle","actions":["A"],"location":"Trận đấu","subgoal":"Đánh địch","thought":"Tung chiêu luôn!"}',
+    )
+    try:
+        agent = VLLMOpenAIGameAgent(
+            vllm_base_url=f"http://127.0.0.1:{p_fast}/v1",
+            model_id="Qwen/Qwen3-VL-4B-Instruct-FP8",
+            smart_vllm_base_url=f"http://127.0.0.1:{p_smart}/v1",
+            smart_model_id="Qwen/Qwen3.5-4B",
+        )
+        frame = Image.new("RGB", (160, 144), (30, 60, 90))
+
+        # Turn 1: normal -> Fast model (Qwen3-VL-4B)
+        d1 = agent.decide(frame)
+        assert d1.model_tier == "fast" and d1.used_thinking is False
+        assert len(fast_calls) == 1 and fast_calls[0]["max_tokens"] == 90
+
+        # Turn 2: entering battle (new frame, not stuck) -> Smart model (Qwen3.5-4B, thinking=False)
+        frame_battle = Image.new("RGB", (160, 144), (210, 210, 210))
+        agent.memory.screen_type = "battle"
+        d2 = agent.decide(frame_battle)
+        assert d2.model_tier == "smart" and d2.used_thinking is False
+        assert len(smart_calls) == 1
+        assert smart_calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+        assert smart_calls[0]["max_tokens"] == 90
+
+        # Turn 3: stuck -> Smart model (Qwen3.5-4B, thinking=True, max_tokens=420)
+        agent.memory.stuck_count = 3
+        d3 = agent.decide(frame_battle)
+        assert d3.model_tier == "smart" and d3.used_thinking is True
+        assert len(smart_calls) == 2
+        assert smart_calls[1]["chat_template_kwargs"] == {"enable_thinking": True}
+        assert smart_calls[1]["max_tokens"] == 420
+        assert len(agent.memory.session_turns) == 3
+
+        print(
+            f"DUAL-MODEL & SESSION PASS: fast_calls={len(fast_calls)}, smart_calls={len(smart_calls)}, "
+            f"session_turns={len(agent.memory.session_turns)}, summary_len={len(sess_mem.session_summary)}"
+        )
+    finally:
+        s_fast.shutdown()
+        s_fast.server_close()
+        s_smart.shutdown()
+        s_smart.server_close()
 
 
 def main() -> None:
     test_context_budget()
     test_vision_delta_and_grid()
+    test_macro_actions_and_parsing()
     test_anti_stuck_and_dedup()
+    test_system1_fast_reflex()
+    test_dual_model_routing_and_session()
     tmp_dir = tempfile.mkdtemp(prefix="ai_live_test_")
     srv, port = start_mock_colab_server()
     try:
@@ -223,6 +513,11 @@ def main() -> None:
         with open(mem_path, "r", encoding="utf-8") as f:
             mem = json.load(f)
         assert mem["location"] == "Phòng khởi đầu"
+        assert mem["screen_type"] == "overworld"
+        assert mem["session_id"].startswith("sess_")
+        assert len(mem["session_turns"]) >= 1
+        reloaded = AgentMemory.from_dict(mem)
+        assert reloaded.session_id == mem["session_id"]
         assert "Khởi động game thành công" in mem["completed_milestones"]
         assert len(mem["episodes"]) >= 1
 
@@ -237,8 +532,8 @@ def main() -> None:
 
         print(
             f"E2E PASS: mode=preview (no mp4), preview_jpeg={len(preview_bytes)} bytes, loc='{mem['location']}', "
-            f"subgoal='{mem['current_subgoal']}', milestones={mem['completed_milestones']}, "
-            f"episodes={len(mem['episodes'])}, kb_facts={kb_facts}"
+            f"screen='{mem['screen_type']}', subgoal='{mem['current_subgoal']}', "
+            f"milestones={mem['completed_milestones']}, episodes={len(mem['episodes'])}, kb_facts={kb_facts}"
         )
     finally:
         srv.shutdown()

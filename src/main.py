@@ -1,4 +1,4 @@
-"""Main loop connecting Emulator (.gba/.gb/.gbc), async Vision-LLM Agent, Renderer, and FFmpegStreamer."""
+"""Main loop connecting Emulator (.gba/.gb/.gbc), System 1/2 Vision-LLM Agent, Renderer, and FFmpegStreamer."""
 
 import argparse
 from collections import deque
@@ -16,6 +16,8 @@ from src.agent import (
     MockAIAgent,
     QwenVLGameAgent,
     RemoteColabAgent,
+    VLLMOpenAIGameAgent,
+    choose_model_route,
 )
 from src.config import StreamConfig
 from src.emulator import BaseEmulator, create_emulator
@@ -80,14 +82,39 @@ def run(max_seconds: Optional[int] = None) -> None:
             max_history=config.max_history_items,
             knowledge_base=kb,
         )
-    else:
-        agent = QwenVLGameAgent(
-            config.model_id,
+    elif config.vllm_api_url:
+        print(
+            f"[Init] Using vLLM OpenAI Server ({config.model_id} @ {config.vllm_api_url}, "
+            f"smart={config.smart_model_id} @ {config.vllm_smart_api_url or 'single-model'})"
+        )
+        agent = VLLMOpenAIGameAgent(
+            vllm_base_url=config.vllm_api_url,
+            model_id=config.model_id,
+            smart_vllm_base_url=config.vllm_smart_api_url,
+            smart_model_id=config.smart_model_id,
             game_goal=config.game_goal,
             anti_stuck_threshold=config.anti_stuck_threshold,
             max_history=config.max_history_items,
             knowledge_base=kb,
         )
+    else:
+        try:
+            agent = QwenVLGameAgent(
+                config.model_id,
+                game_goal=config.game_goal,
+                anti_stuck_threshold=config.anti_stuck_threshold,
+                max_history=config.max_history_items,
+                knowledge_base=kb,
+            )
+        except ModuleNotFoundError as exc:
+            emu.close()
+            kb.close()
+            raise RuntimeError(
+                f"Thiếu thư viện chạy AI cục bộ ({exc}). Trên Windows bạn cần kết nối tới Colab GPU "
+                "hoặc bật chế độ Mock để xem Preview:\n"
+                "  1) Nối Colab: uv run python -m src.main --rom roms/pokemon.gbc --colab-url https://<link-colab>\n"
+                "  2) Test giao diện không cần GPU: uv run python -m src.main --rom roms/pokemon.gbc --mock"
+            ) from exc
     _load_persistence(emu, agent, config)
 
     renderer = StreamRenderer(config.width, config.height)
@@ -111,7 +138,13 @@ def run(max_seconds: Optional[int] = None) -> None:
     thinking_lock = threading.Lock()
     is_thinking = False
     is_stuck = False
+    is_fast_reflex = False
+    current_route_label = "THINKING-4B"
+    current_brain_label = "QWEN3-4B"
     latest_decision: Optional[AgentDecision] = None
+
+    settle_counter = 0
+    settle_frame: Optional[Image.Image] = None
 
     def think_worker(snapshot: Image.Image) -> None:
         nonlocal is_thinking, latest_decision
@@ -128,7 +161,7 @@ def run(max_seconds: Optional[int] = None) -> None:
     start_time = time.monotonic()
     last_save_time = start_time
 
-    print(f"[Stream] Running in '{config.mode}' mode at {config.fps}fps...")
+    print(f"[Stream] Running in '{config.mode}' mode at {config.fps}fps (turbo={config.enable_turbo})...")
     try:
         while True:
             loop_start = time.monotonic()
@@ -136,11 +169,18 @@ def run(max_seconds: Optional[int] = None) -> None:
                 print("[Stream] Reached max_seconds limit, stopping cleanly.")
                 break
 
-            # Apply finished AI decision without blocking video frames
+            # Apply finished System 2 AI decision without blocking video frames
             with thinking_lock:
                 if latest_decision is not None:
                     renderer.set_thought(latest_decision.thought)
                     is_stuck = latest_decision.is_stuck
+                    is_fast_reflex = latest_decision.is_fast_reflex
+                    if latest_decision.used_thinking:
+                        current_brain_label = "QWEN3.5-THINK"
+                    elif latest_decision.model_tier == "smart":
+                        current_brain_label = "QWEN3.5"
+                    else:
+                        current_brain_label = "MOCK-AI" if config.use_mock_ai else "QWEN3-4B"
                     action_queue.extend(latest_decision.actions)
                     latest_decision = None
                 currently_thinking = is_thinking
@@ -161,23 +201,70 @@ def run(max_seconds: Optional[int] = None) -> None:
                 button_timer = config.action_hold_frames
                 recent_actions.append(next_btn)
                 recent_actions = recent_actions[-10:]
+                settle_counter = 0
+                settle_frame = None
 
-            # Advance emulator 2 frames per 30fps tick (~60fps native console rate)
-            emu.tick(2)
+            # Gentle dynamic turbo during dialog / overworld movement
+            if (
+                config.enable_turbo
+                and (action_queue or active_button is not None)
+                and agent.memory.screen_type in ("dialog", "overworld", "title")
+            ):
+                ticks = config.turbo_ticks_fast
+            else:
+                ticks = config.turbo_ticks_normal
+
+            emu.tick(ticks)
             game_img = emu.get_frame()
             audio_pcm = emu.get_audio()
 
-            # Trigger async AI thinking periodically when queue is empty
+            # Wait briefly for animation settle, then run System 1 (<5ms) or dispatch System 2
             if (
                 not currently_thinking
                 and not action_queue
-                and frame_count % config.think_interval_frames == 0
+                and active_button is None
+                and button_timer == 0
             ):
-                with thinking_lock:
-                    is_thinking = True
-                threading.Thread(target=think_worker, args=(game_img,), daemon=True).start()
+                if settle_counter == 0:
+                    settle_frame = game_img.copy()
+                settle_counter += 1
+                if settle_counter >= config.think_interval_frames:
+                    fast_decision = agent.try_fast_reflex(game_img, idle_frame=settle_frame)
+                    settle_counter = 0
+                    settle_frame = None
+                    if fast_decision is not None:
+                        renderer.set_thought(fast_decision.thought)
+                        is_stuck = fast_decision.is_stuck
+                        is_fast_reflex = True
+                        current_brain_label = "SYSTEM-1"
+                        action_queue.extend(fast_decision.actions)
+                    else:
+                        is_fast_reflex = False
+                        stuck_now = agent.memory.stuck_count >= agent.anti_stuck_threshold
+                        route_tier, route_think = choose_model_route(agent.memory, stuck_now)
+                        if route_think:
+                            current_route_label = "DEEP-THINK"
+                            current_brain_label = "QWEN3.5-THINK"
+                        elif route_tier == "smart":
+                            current_route_label = "BATTLE-3.5"
+                            current_brain_label = "QWEN3.5"
+                        else:
+                            current_route_label = "THINKING-4B"
+                            current_brain_label = "MOCK-AI" if config.use_mock_ai else "QWEN3-4B"
+                        with thinking_lock:
+                            is_thinking = True
+                            currently_thinking = True
+                        threading.Thread(
+                            target=think_worker, args=(game_img.copy(),), daemon=True
+                        ).start()
 
-            status = "THINKING" if currently_thinking else "PLAYING"
+            if currently_thinking:
+                status = current_route_label
+            elif is_fast_reflex and (action_queue or active_button is not None):
+                status = "FAST-REFLEX"
+            else:
+                status = "PLAYING"
+
             milestones_done = len(agent.memory.completed_milestones)
             goal_summary = f"[{agent.memory.location}] {agent.memory.current_subgoal}"
             if milestones_done > 0:
@@ -188,6 +275,13 @@ def run(max_seconds: Optional[int] = None) -> None:
                 recent_actions=recent_actions,
                 status_label=status,
                 is_stuck=is_stuck,
+                step_count=agent.memory.step_count,
+                kb_facts=kb.count(),
+                screen_type=agent.memory.screen_type,
+                brain_label=current_brain_label,
+                turbo_active=(ticks > config.turbo_ticks_normal),
+                session_turns=len(agent.memory.session_turns),
+                active_button=active_button,
             )
             if streamer is not None:
                 streamer.write_frame(rgb_bytes, audio_pcm)
@@ -216,7 +310,16 @@ def run(max_seconds: Optional[int] = None) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="AI Plays Game -> YouTube Live RTMP")
+    parser = argparse.ArgumentParser(description="AI Plays Game -> YouTube Live")
     parser.add_argument("--max-seconds", type=int, default=None, help="Optional duration limit for testing")
+    parser.add_argument("--rom", type=str, default=None, help="Path to .gba/.gb/.gbc ROM file")
+    parser.add_argument("--colab-url", type=str, default=None, help="Remote Colab AI Server URL")
+    parser.add_argument("--mock", action="store_true", help="Run with MockAIAgent (no GPU needed)")
     args = parser.parse_args()
+    if args.rom:
+        os.environ["GAME_ROM_PATH"] = args.rom
+    if args.colab_url:
+        os.environ["COLAB_API_URL"] = args.colab_url
+    if args.mock:
+        os.environ["USE_MOCK_AI"] = "1"
     run(max_seconds=args.max_seconds)

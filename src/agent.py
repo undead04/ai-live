@@ -1,9 +1,10 @@
-"""Vision-LLM Game AI Agent with 3-tier memory, quest goals, and anti-stuck detection."""
+"""Vision-LLM Game AI Agent with System 1/2 dual brain, Tabu Mask, Novelty, and vLLM/Qwen3-VL support."""
 
 import base64
 from dataclasses import dataclass, field
 import io
 import json
+import os
 import random
 import re
 import time
@@ -11,53 +12,58 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from PIL import Image
 
 from src.knowledge import SelfLearningKnowledgeBase
-from src.vision import classify_visual_delta, prepare_ai_vision_frame
+from src.vision import (
+    analyze_visual_delta,
+    compute_state_hash,
+    detect_dialog_box_heuristic,
+    hamming_distance,
+    measure_idle_noise,
+    prepare_ai_vision_frame,
+)
 
 VALID_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "A", "B", "L", "R", "START", "SELECT"}
 _DIRECTIONAL_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT"}
 _EXPLORE_PATTERNS = [
-    ["RIGHT", "RIGHT", "UP"],
-    ["DOWN", "DOWN", "LEFT"],
-    ["UP", "UP", "RIGHT"],
-    ["LEFT", "LEFT", "DOWN"],
+    ["RIGHT", "RIGHT", "RIGHT"],
+    ["DOWN", "DOWN", "DOWN"],
+    ["LEFT", "LEFT", "LEFT"],
+    ["UP", "UP", "UP"],
+    ["START", "A"],
+    ["B", "DOWN", "A"],
 ]
+_MACRO_PATTERN = re.compile(r"^([A-Z]+)\s*[*xX]\s*(\d+)$")
 
 DEFAULT_GAME_GOAL = (
     "Khám phá thế giới Pokémon, nhận Pokémon khởi đầu, luyện cấp, "
     "thu thập 8 Huy hiệu Gym và vô địch Liên đoàn Pokémon."
 )
 
-SYSTEM_PROMPT = """Bạn là một AI VTuber đang livestream tự chơi game GBA/GameBoy (như Pokémon) trên YouTube.
+SYSTEM_PROMPT = """Bạn là AI VTuber tự chơi game GBA/GameBoy (như Pokémon).
 
-QUY TẮC QUAN TRỌNG NHẤT — NHÌN ẢNH TRƯỚC, BỘ NHỚ SAU:
-- Luôn tin tưởng ẢNH MÀN HÌNH HIỆN TẠI hơn là vị trí cũ trong Sổ Tay.
-- Nếu Sổ Tay cũ ghi "Màn hình tiêu đề" hay "Đọc thông báo", nhưng trong ảnh bạn thấy NHÂN VẬT ĐANG ĐỨNG TRONG PHÒNG/BẢN ĐỒ, phải cập nhật "location" và "screen_type" ngay lập tức!
+NHÌN ẢNH HIỆN TẠI TRƯỚC, BỘ NHỚ SAU:
+- Ảnh có lưới tọa độ 3x3 (A1..C3; nhân vật thường quanh B2). Luôn tin ảnh hiện tại hơn Sổ Tay cũ.
+- Phân loại `screen_type`:
+  1. "title": Logo/Start/Intro -> `["START"]` hoặc `["A*2"]`.
+  2. "dialog": Hộp thoại chữ ở dưới -> `["A*2"]` (hoặc `["B"]` nếu muốn hủy).
+  3. "naming": Bảng chữ cái nhập tên có chữ END/OK -> di chuyển con trỏ tới END/OK rồi `A`, hoặc thử `["START","A"]` để xác nhận nhanh.
+  4. "menu": Túi đồ/Menu ngoài ý muốn -> `["B"]` để thoát.
+  5. "overworld": Nhân vật đứng trên map, KHÔNG có hộp thoại -> TUYỆT ĐỐI không chỉ bấm A! Đi hướng tới cửa/cầu thang/thảm đỏ (vd `["RIGHT*4","UP*2"]`).
+  6. "battle": Đấu Pokémon -> chọn FIGHT và tung chiêu (`A` / mũi tên).
 
-PHÂN LOẠI MÀN HÌNH (screen_type) & HÀNH ĐỘNG ĐÚNG:
-1. "title" (Màn hình logo game / Start / Intro mở đầu): Bấm START hoặc A.
-2. "dialog" (Có khung hộp thoại chữ trắng/đen ở dưới màn hình): Bấm A (hoặc B) để đọc tiếp.
-3. "overworld" (Thấy nhân vật đứng trong phòng/đường đi và KHÔNG có hộp thoại chữ ở dưới):
-   - TUYỆT ĐỐI KHÔNG đứng yên bấm A liên tục!
-   - Ảnh có kẻ LƯỚI TỌA ĐỘ 3x3 (A1..C3: hàng trên A1-B1-C1, giữa A2-B2-C2, dưới A3-B3-C3). Nhân vật thường ở quanh ô B2.
-   - Tìm ô chứa cầu thang/cửa ra/thảm đỏ (vd: cầu thang ở C1 -> đi RIGHT, UP; thảm đỏ ở B3 -> đi DOWN) và ưu tiên lối ra đã biết trong Sổ Tay.
-   - BẮT BUỘC chọn 3 đến 6 phím mũi tên (UP, DOWN, LEFT, RIGHT).
-4. "menu" (Đang mở túi đồ / Menu ngoài ý muốn): Bấm B để thoát.
-5. "battle" (Đang đấu Pokémon): Chọn FIGHT và tung chiêu (A / phím mũi tên).
+Quy tắc học nhanh:
+- Đọc kỹ mục "ĐÃ THỬ VÔ ÍCH (CẤM lặp)" và "Nút CHƯA THỬ" — tuyệt đối không lặp nút vừa bị chặn!
+- Hỗ trợ macro lặp `"RIGHT*4"`, `"A*3"` (tối đa 12 phím sau khi bung).
+- Nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, L, R, START, SELECT. Chỉ nói về game.
 
-Chú ý đọc "Kết quả đo thực tế lượt trước" trong Sổ Tay: nếu vừa bị BỊ CHẶN thì ĐỪNG lặp lại hướng đó!
-
-Các nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, L, R, START, SELECT.
-Quy tắc an toàn: Tuyệt đối chỉ nói về game, không nhắc nội dung nhạy cảm hay xúc phạm.
-
-Trả về DUY NHẤT một JSON hợp lệ (không thêm chữ ngoài JSON):
+Trả về DUY NHẤT 1 JSON ngắn gọn (đưa screen_type & actions lên đầu):
 {
-  "screen_type": "title | dialog | overworld | battle | menu",
-  "location": "Vị trí thực tế trong ảnh (vd: Phòng ngủ, Tầng 1, Thị trấn, Trận đấu)",
-  "current_subgoal": "Mục tiêu trước mắt cần làm ngay (tối đa 12 từ)",
-  "completed_milestone": "Cột mốc quan trọng vừa hoàn thành (hoặc \"\" nếu chưa có)",
-  "lesson": "Bài học thật sự mới (hoặc \"\" nếu không có)",
-  "thought": "Suy nghĩ nội tâm hài hước bằng tiếng Việt cho khán giả đọc (1-2 câu)",
-  "actions": ["RIGHT", "RIGHT", "UP"]
+  "screen_type": "title | dialog | naming | menu | overworld | battle",
+  "actions": ["RIGHT*3", "UP"],
+  "location": "Vị trí thực tế trong ảnh (tối đa 6 từ)",
+  "subgoal": "Mục tiêu ngay trước mắt (tối đa 10 từ)",
+  "milestone": "Cột mốc lớn vừa xong hoặc \"\"",
+  "lesson": "Quy luật thật sự mới hoặc \"\"",
+  "thought": "1 câu bình luận tiếng Việt dí dỏm (<=15 từ)"
 }"""
 
 
@@ -71,6 +77,9 @@ class AgentDecision:
     completed_milestone: str = ""
     lesson: str = ""
     is_stuck: bool = False
+    is_fast_reflex: bool = False
+    model_tier: str = "fast"
+    used_thinking: bool = False
 
     @property
     def notes(self) -> str:
@@ -82,6 +91,10 @@ class AgentMemory:
     grand_goal: str = DEFAULT_GAME_GOAL
     location: str = "Khởi động game"
     current_subgoal: str = "Vào game và bắt đầu cuộc phiêu lưu."
+    screen_type: str = "title"
+    session_id: str = field(default_factory=lambda: time.strftime("sess_%Y%m%d_%H%M%S"))
+    session_turns: List[Dict[str, str]] = field(default_factory=list)
+    session_summary: str = ""
     completed_milestones: List[str] = field(default_factory=list)
     lessons: List[str] = field(default_factory=list)
     episodes: List[Dict[str, Any]] = field(default_factory=list)
@@ -89,6 +102,11 @@ class AgentMemory:
     history: List[str] = field(default_factory=list)
     step_count: int = 0
     last_frame_hash: str = ""
+    last_state_hash: str = ""
+    last_visit_count: int = 0
+    last_changed_cells: List[str] = field(default_factory=list)
+    blocked_actions_here: List[str] = field(default_factory=list)
+    untried_buttons_here: List[str] = field(default_factory=list)
     stuck_count: int = 0
     last_outcome: str = "initial"
     last_diff_pct: float = 0.0
@@ -102,11 +120,20 @@ class AgentMemory:
             "grand_goal": self.grand_goal,
             "location": self.location,
             "current_subgoal": self.current_subgoal,
+            "screen_type": self.screen_type,
+            "session_id": self.session_id,
+            "session_turns": self.session_turns[-10:],
+            "session_summary": self.session_summary,
             "completed_milestones": self.completed_milestones,
             "lessons": self.lessons,
             "episodes": self.episodes,
             "history": self.history,
             "step_count": self.step_count,
+            "last_state_hash": self.last_state_hash,
+            "last_visit_count": self.last_visit_count,
+            "last_changed_cells": self.last_changed_cells,
+            "blocked_actions_here": self.blocked_actions_here,
+            "untried_buttons_here": self.untried_buttons_here,
             "stuck_count": self.stuck_count,
             "last_outcome": self.last_outcome,
             "last_diff_pct": self.last_diff_pct,
@@ -122,26 +149,51 @@ class AgentMemory:
                 or data.get("notes")
                 or "Tiếp tục hành trình trong game."
             ),
+            screen_type=str(data.get("screen_type") or "overworld"),
+            session_id=str(data.get("session_id") or time.strftime("sess_%Y%m%d_%H%M%S")),
+            session_turns=list(data.get("session_turns", []))[-10:],
+            session_summary=str(data.get("session_summary") or ""),
             completed_milestones=list(data.get("completed_milestones", []))[-12:],
             lessons=list(data.get("lessons", []))[-5:],
             episodes=list(data.get("episodes", []))[-5:],
             history=list(data.get("history", []))[-16:],
             step_count=int(data.get("step_count", 0)),
+            last_state_hash=str(data.get("last_state_hash") or ""),
+            last_visit_count=int(data.get("last_visit_count", 0)),
+            last_changed_cells=list(data.get("last_changed_cells", []))[:3],
+            blocked_actions_here=list(data.get("blocked_actions_here", []))[:8],
+            untried_buttons_here=list(data.get("untried_buttons_here", []))[:8],
             stuck_count=int(data.get("stuck_count", 0)),
             last_outcome=str(data.get("last_outcome") or "initial"),
             last_diff_pct=float(data.get("last_diff_pct", 0.0)),
         )
 
 
-def _sanitize_actions(raw_actions: Any) -> List[str]:
-    if not isinstance(raw_actions, list):
+def _sanitize_actions(raw_actions: Any, max_len: int = 12) -> List[str]:
+    if isinstance(raw_actions, str):
+        raw_list = [part.strip() for part in raw_actions.split(",") if part.strip()]
+    elif isinstance(raw_actions, list):
+        raw_list = raw_actions
+    else:
         return ["A"]
-    actions = [
-        str(btn).strip().upper()
-        for btn in raw_actions
-        if str(btn).strip().upper() in VALID_BUTTONS
-    ][:6]
-    return actions or ["A"]
+
+    expanded: List[str] = []
+    for item in raw_list:
+        token = str(item).strip().upper()
+        if not token:
+            continue
+        match = _MACRO_PATTERN.match(token)
+        if match:
+            btn, count_str = match.group(1), match.group(2)
+            if btn in VALID_BUTTONS:
+                repeat = max(1, min(6, int(count_str)))
+                expanded.extend([btn] * repeat)
+        elif token in VALID_BUTTONS:
+            expanded.append(token)
+        if len(expanded) >= max_len:
+            break
+
+    return expanded[:max_len] or ["A"]
 
 
 def _word_tokens(text: str) -> Set[str]:
@@ -166,8 +218,10 @@ def _parse_decision_json(
     fallback_location: str,
     fallback_subgoal: str,
 ) -> AgentDecision:
-    """Extract structured JSON decision from LLM output safely."""
-    match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+    """Extract structured JSON decision from LLM output safely (stripping <think> blocks)."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL)
+    cleaned = re.sub(r"<think>.*?(?=\{)", "", cleaned, flags=re.DOTALL)
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
     if match:
         try:
             data = json.loads(match.group(0))
@@ -175,10 +229,17 @@ def _parse_decision_json(
             screen_type = str(data.get("screen_type", "overworld")).strip().lower() or "overworld"
             location = str(data.get("location", "")).strip() or fallback_location
             subgoal = (
-                str(data.get("current_subgoal") or data.get("notes") or "").strip()
+                str(
+                    data.get("subgoal")
+                    or data.get("current_subgoal")
+                    or data.get("notes")
+                    or ""
+                ).strip()
                 or fallback_subgoal
             )
-            milestone = str(data.get("completed_milestone", "")).strip()
+            milestone = str(
+                data.get("milestone") or data.get("completed_milestone") or ""
+            ).strip()
             lesson = str(data.get("lesson", "")).strip()
             actions = _sanitize_actions(data.get("actions", ["A"]))
             if not thought:
@@ -217,9 +278,9 @@ def build_system_prompt(grand_goal: str) -> str:
 
 
 def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
-    """Build a strictly budgeted 3-tier prompt ordered semi-static -> volatile."""
+    """Build a strictly budgeted prompt (<1600 chars) with delta, novelty, tabu, and RAG context."""
     milestones_str = (
-        "\n".join(f"  - {_truncate(m, 60)}" for m in memory.completed_milestones[-6:])
+        "\n".join(f"  - {_truncate(m, 55)}" for m in memory.completed_milestones[-4:])
         if memory.completed_milestones
         else "  - (Chưa có)"
     )
@@ -227,7 +288,7 @@ def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
         f"[{memory.location}] {l}" for l in memory.lessons[-4:]
     ]
     lessons_str = (
-        "\n".join(f"  - {_truncate(item, 95)}" for item in knowledge_items[:4])
+        "\n".join(f"  - {_truncate(item, 90)}" for item in knowledge_items[:4])
         if knowledge_items
         else "  - (Chưa có)"
     )
@@ -236,49 +297,207 @@ def format_memory_prompt(memory: AgentMemory, is_stuck: bool) -> str:
         for ep in memory.episodes[-4:]:
             acts = ",".join(ep.get("actions", []))
             outcome = ep.get("outcome", "ok")
-            loc = _truncate(ep.get("location", "?"), 24)
-            thought = _truncate(ep.get("thought", ""), 60)
+            loc = _truncate(ep.get("location", "?"), 20)
+            thought = _truncate(ep.get("thought", ""), 48)
             ep_lines.append(
-                f"  #{ep.get('step', '?')} [{loc}] Nút=[{acts}] ({outcome}) | {thought}"
+                f"  #{ep.get('step', '?')} [{loc}] [{acts}]({outcome}) | {thought}"
             )
         episodes_str = "\n".join(ep_lines)
     else:
         episodes_str = "  - (Lượt đầu tiên)"
 
+    cells_note = f" tại [{','.join(memory.last_changed_cells[:3])}]" if memory.last_changed_cells else ""
     outcome_map = {
-        "blocked": f"BỊ CHẶN (ảnh chỉ đổi {memory.last_diff_pct:.1f}% -> nút vừa bấm vô ích)",
-        "moved": f"ĐÃ DI CHUYỂN/TƯƠNG TÁC (ảnh đổi {memory.last_diff_pct:.1f}%)",
-        "scene_change": f"CHUYỂN CẢNH MỚI (ảnh đổi {memory.last_diff_pct:.1f}%!)",
+        "blocked": f"BỊ CHẶN (đổi {memory.last_diff_pct:.1f}% -> nút vừa bấm vô ích)",
+        "micro_change": f"THAY ĐỔI NHỎ{cells_note} ({memory.last_diff_pct:.1f}%, con trỏ/chữ vừa đổi)",
+        "moved": f"ĐÃ DI CHUYỂN/TƯƠNG TÁC{cells_note} ({memory.last_diff_pct:.1f}%)",
+        "scene_change": f"CHUYỂN CẢNH MỚI ({memory.last_diff_pct:.1f}%!)",
         "initial": "Lượt khởi đầu",
     }
     feedback_line = outcome_map.get(memory.last_outcome, f"Đổi {memory.last_diff_pct:.1f}%")
 
+    if memory.last_visit_count <= 1:
+        novelty_line = "MỚI TINH (lần 1)"
+    elif memory.last_visit_count >= 5:
+        novelty_line = f"Cảnh cũ lặp lại (lần {memory.last_visit_count}, hãy tìm hướng/nút mới!)"
+    else:
+        novelty_line = f"Đã qua {memory.last_visit_count} lần"
+
+    tabu_str = ", ".join(memory.blocked_actions_here[:5]) if memory.blocked_actions_here else "(Chưa)"
+    untried_str = ", ".join(memory.untried_buttons_here[:7]) if memory.untried_buttons_here else "(Đã thử hết)"
+
     stuck_hint = (
-        f"\n⚠️ KẸT ĐƯỜNG ({memory.stuck_count} lượt không đổi): "
-        "Đổi hướng khác hoặc bấm B / START!"
+        f"\n⚠️ KẸT ({memory.stuck_count} lượt): Đổi sang nút CHƯA THỬ hoặc START/B!"
         if is_stuck
         else ""
     )
 
     return (
-        f"Kết quả đo thực tế lượt trước: {feedback_line}\n"
-        f"Cột mốc đã xong:\n{milestones_str}\n"
-        f"Kiến thức & Lối ra tự học (RAG):\n{lessons_str}\n"
-        f"Vị trí: {_truncate(memory.location, 48)} | "
-        f"Mục tiêu gần: {_truncate(memory.current_subgoal, 80)}\n"
+        f"Lượt trước: {feedback_line}\n"
+        f"Trạng thái cảnh: {novelty_line}\n"
+        f"ĐÃ THỬ VÔ ÍCH ở cảnh này (CẤM lặp): {tabu_str}\n"
+        f"Nút CHƯA THỬ ở đây: {untried_str}\n"
+        f"Cột mốc:\n{milestones_str}\n"
+        f"Kiến thức RAG:\n{lessons_str}\n"
+        f"Vị trí: {_truncate(memory.location, 42)} | Mục tiêu: {_truncate(memory.current_subgoal, 70)}\n"
         f"4 lượt gần nhất:\n{episodes_str}"
         f"{stuck_hint}\n"
-        f"[Lượt #{memory.step_count + 1}] Nhìn ảnh lưới A1-C3 và trả về JSON."
+        f"[Lượt #{memory.step_count + 1}] Nhìn ảnh A1-C3 và trả về JSON."
     )
 
 
+def choose_model_route(memory: AgentMemory, is_stuck: bool) -> Tuple[str, bool]:
+    """Select (model_tier, enable_thinking): 'fast' Qwen3-VL-4B vs 'smart' Qwen3.5."""
+    is_hard = (
+        bool(is_stuck)
+        or memory.last_visit_count >= 5
+        or (memory.screen_type in ("naming", "menu", "battle") and memory.stuck_count >= 1)
+    )
+    if is_hard:
+        return ("smart", True)
+    if memory.screen_type == "battle":
+        return ("smart", False)
+    return ("fast", False)
+
+
+def _summarize_evicted_turns(evicted: List[Dict[str, str]]) -> str:
+    parts: List[str] = []
+    for turn in evicted:
+        raw_ast = turn.get("assistant", "")
+        try:
+            data = json.loads(raw_ast)
+            loc = _truncate(data.get("location", "?"), 18)
+            acts = ",".join(data.get("actions", []))
+            parts.append(f"[{loc}:{acts}]")
+        except Exception:
+            parts.append(_truncate(raw_ast, 36))
+    return " -> ".join(parts)
+
+
+def append_session_turn(
+    memory: AgentMemory,
+    user_summary: str,
+    assistant_json: str,
+    tag: str = "llm",
+    max_turns: int = 10,
+    keep_recent: int = 4,
+) -> None:
+    """Append a multi-turn session item, merging consecutive reflex turns and compacting in blocks."""
+    if tag == "reflex" and memory.session_turns and memory.session_turns[-1].get("tag") == "reflex":
+        last = memory.session_turns[-1]
+        count = int(last.get("count", "1")) + 1
+        last["count"] = str(count)
+        last["user"] = _truncate(f"{user_summary} (x{count})", 240)
+        last["assistant"] = _truncate(assistant_json, 220)
+        return
+
+    memory.session_turns.append(
+        {
+            "user": _truncate(user_summary, 240),
+            "assistant": _truncate(assistant_json, 220),
+            "tag": tag,
+            "count": "1",
+        }
+    )
+
+    if len(memory.session_turns) > max_turns:
+        evicted = memory.session_turns[:-keep_recent]
+        memory.session_turns = memory.session_turns[-keep_recent:]
+        digest = _summarize_evicted_turns(evicted)
+        if digest:
+            combined = f"{memory.session_summary} | {digest}".strip(" |")
+            memory.session_summary = combined[-500:]
+
+
+def format_turn_prompt(memory: AgentMemory, is_stuck: bool) -> str:
+    """Compact current-turn prompt when prior turns are already in the rolling session."""
+    knowledge_items = memory.retrieved_knowledge[:4] or [
+        f"[{memory.location}] {l}" for l in memory.lessons[-3:]
+    ]
+    lessons_str = (
+        "\n".join(f"  - {_truncate(item, 90)}" for item in knowledge_items[:4])
+        if knowledge_items
+        else "  - (Chưa có)"
+    )
+
+    cells_note = f" tại [{','.join(memory.last_changed_cells[:3])}]" if memory.last_changed_cells else ""
+    outcome_map = {
+        "blocked": f"BỊ CHẶN (đổi {memory.last_diff_pct:.1f}% -> nút vừa bấm vô ích)",
+        "micro_change": f"THAY ĐỔI NHỎ{cells_note} ({memory.last_diff_pct:.1f}%, con trỏ/chữ vừa đổi)",
+        "moved": f"ĐÃ DI CHUYỂN/TƯƠNG TÁC{cells_note} ({memory.last_diff_pct:.1f}%)",
+        "scene_change": f"CHUYỂN CẢNH MỚI ({memory.last_diff_pct:.1f}%!)",
+        "initial": "Lượt khởi đầu",
+    }
+    feedback_line = outcome_map.get(memory.last_outcome, f"Đổi {memory.last_diff_pct:.1f}%")
+
+    if memory.last_visit_count <= 1:
+        novelty_line = "MỚI TINH (lần 1)"
+    elif memory.last_visit_count >= 5:
+        novelty_line = f"Cảnh cũ lặp lại (lần {memory.last_visit_count}, hãy tìm hướng/nút mới!)"
+    else:
+        novelty_line = f"Đã qua {memory.last_visit_count} lần"
+
+    tabu_str = ", ".join(memory.blocked_actions_here[:5]) if memory.blocked_actions_here else "(Chưa)"
+    untried_str = ", ".join(memory.untried_buttons_here[:7]) if memory.untried_buttons_here else "(Đã thử hết)"
+    stuck_hint = (
+        f"\n⚠️ KẸT ({memory.stuck_count} lượt): Suy nghĩ kỹ & đổi sang nút CHƯA THỬ hoặc START/B!"
+        if is_stuck
+        else ""
+    )
+
+    return (
+        f"Lượt trước: {feedback_line}\n"
+        f"Trạng thái cảnh: {novelty_line}\n"
+        f"ĐÃ THỬ VÔ ÍCH ở cảnh này (CẤM lặp): {tabu_str}\n"
+        f"Nút CHƯA THỬ ở đây: {untried_str}\n"
+        f"Kiến thức RAG:\n{lessons_str}\n"
+        f"Vị trí: {_truncate(memory.location, 42)} | Mục tiêu: {_truncate(memory.current_subgoal, 70)}"
+        f"{stuck_hint}\n"
+        f"[Lượt #{memory.step_count + 1}] Nhìn ảnh A1-C3 và trả về JSON."
+    )
+
+
+def build_chat_messages(
+    memory: AgentMemory,
+    user_text: str,
+    image_item: Dict[str, Any],
+    system_as_list: bool = False,
+) -> List[Dict[str, Any]]:
+    """Build multi-turn session messages with anchored summary and strictly 1 image on current turn."""
+    def _txt(val: str) -> Any:
+        return [{"type": "text", "text": val}] if system_as_list else val
+
+    system_text = build_system_prompt(memory.grand_goal)
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": _txt(system_text)}]
+
+    if memory.session_summary:
+        messages.append(
+            {"role": "user", "content": _txt(f"[Tóm tắt phiên {memory.session_id}]: {memory.session_summary}")}
+        )
+        messages.append(
+            {"role": "assistant", "content": _txt("Đã nắm bối cảnh hành trình trước đó.")}
+        )
+
+    for turn in memory.session_turns:
+        messages.append({"role": "user", "content": _txt(turn.get("user", ""))})
+        messages.append({"role": "assistant", "content": _txt(turn.get("assistant", ""))})
+
+    messages.append(
+        {
+            "role": "user",
+            "content": [image_item, {"type": "text", "text": user_text}],
+        }
+    )
+    return messages
+
+
 class BaseGameAgent:
-    """Shared 3-tier memory, anti-stuck tracking, and prompt formatting."""
+    """Shared dual-brain memory, System 1 fast reflex, Tabu Mask, Novelty, and anti-stuck."""
 
     def __init__(
         self,
         game_goal: str = DEFAULT_GAME_GOAL,
-        anti_stuck_threshold: int = 3,
+        anti_stuck_threshold: int = 2,
         max_history: int = 8,
         knowledge_base: Optional[SelfLearningKnowledgeBase] = None,
     ) -> None:
@@ -289,6 +508,13 @@ class BaseGameAgent:
         self._prev_frame: Optional[Image.Image] = None
         self._last_actions: List[str] = []
         self._last_location: str = ""
+        self._last_state_hash: str = ""
+        self._last_screen_type: str = "title"
+        self._consecutive_fast_dialog: int = 0
+        self._consecutive_policy_hits: int = 0
+        self._prev_stuck_count: int = 0
+        self._micro_repeat_count: int = 0
+        self._pending_observation: Optional[Tuple[bool, str, float]] = None
 
     def refresh_retrieved_knowledge(self) -> List[str]:
         if self.knowledge_base is not None:
@@ -303,56 +529,224 @@ class BaseGameAgent:
             ]
         return self.memory.retrieved_knowledge
 
-    def observe_frame(self, frame: Image.Image) -> Tuple[bool, str, float]:
-        """Measure visual delta from previous turn and ground past actions in reality."""
-        outcome, ratio = classify_visual_delta(self._prev_frame, frame)
-        self.memory.last_outcome = outcome
-        self.memory.last_diff_pct = round(ratio * 100.0, 1)
+    def observe_frame(
+        self, frame: Image.Image, idle_frame: Optional[Image.Image] = None
+    ) -> Tuple[bool, str, float]:
+        """Measure smart visual delta, update state-action memory, novelty, and breakthrough lessons."""
+        idle_noise = measure_idle_noise(idle_frame, frame)
+        delta = analyze_visual_delta(self._prev_frame, frame, idle_noise=idle_noise)
+        state_hash = compute_state_hash(frame)
+
+        self.memory.last_outcome = delta.outcome
+        self.memory.last_diff_pct = round(delta.raw_ratio * 100.0, 1)
+        self.memory.last_changed_cells = list(delta.changed_cells)
+        self.memory.last_state_hash = state_hash
 
         if self.memory.episodes:
-            self.memory.episodes[-1]["outcome"] = outcome
+            self.memory.episodes[-1]["outcome"] = delta.outcome
 
-        if self.knowledge_base is not None and self._last_actions and outcome == "blocked":
-            act_str = ",".join(self._last_actions)
-            self.knowledge_base.record_rule(
-                self._last_location or self.memory.location,
-                self.memory.current_subgoal,
-                self._last_actions,
-                "blocked",
-                f"Bấm {act_str} bị chặn, không đổi hình",
-                self.memory.step_count,
+        is_novel = state_hash != self._last_state_hash
+        if self.knowledge_base is not None:
+            if self._last_actions and delta.outcome != "initial":
+                if self._last_state_hash:
+                    self.knowledge_base.record_state_action(
+                        self._last_state_hash,
+                        self._last_actions,
+                        delta.outcome,
+                        self._last_screen_type or self.memory.screen_type,
+                        self.memory.step_count,
+                    )
+                self.knowledge_base.penalize_contradicting_rules(
+                    self._last_location or self.memory.location,
+                    self._last_actions,
+                    delta.outcome,
+                )
+                if delta.outcome == "blocked":
+                    act_str = ",".join(self._last_actions)
+                    self.knowledge_base.record_rule(
+                        self._last_location or self.memory.location,
+                        self.memory.current_subgoal,
+                        self._last_actions,
+                        "blocked",
+                        f"Bấm {act_str} bị chặn, không đổi hình",
+                        self.memory.step_count,
+                    )
+
+            visit_count, is_novel = self.knowledge_base.record_visit(
+                state_hash, self.memory.location, self.memory.step_count
             )
+            self.memory.last_visit_count = visit_count
 
-        if outcome == "blocked":
-            self.memory.stuck_count += 1
+            summary = self.knowledge_base.get_state_action_summary(state_hash)
+            self.memory.blocked_actions_here = summary["blocked_actions"]
+            self.memory.untried_buttons_here = summary["untried_buttons"]
+
+            if (
+                self._prev_stuck_count >= 2
+                and delta.outcome in ("scene_change", "moved")
+                and self._last_actions
+            ):
+                self.knowledge_base.record_reflection(
+                    self._last_location or self.memory.location,
+                    f"Thoát kẹt thành công bằng {','.join(self._last_actions)}",
+                    self.memory.step_count,
+                )
         else:
+            self.memory.last_visit_count = 1 if is_novel else self.memory.last_visit_count + 1
+
+        if (
+            delta.outcome == "micro_change"
+            and self._last_state_hash
+            and hamming_distance(state_hash, self._last_state_hash) <= 3
+        ):
+            self._micro_repeat_count += 1
+        else:
+            self._micro_repeat_count = 0
+
+        if delta.outcome == "blocked" or self._micro_repeat_count > 5:
+            self.memory.stuck_count += 1
+        elif delta.outcome in ("moved", "scene_change") or is_novel:
             self.memory.stuck_count = 0
 
         self._prev_frame = frame.copy()
-        return self.memory.stuck_count >= self.anti_stuck_threshold, outcome, ratio
+        return (
+            self.memory.stuck_count >= self.anti_stuck_threshold,
+            delta.outcome,
+            delta.raw_ratio,
+        )
+
+    def try_fast_reflex(
+        self, frame: Image.Image, idle_frame: Optional[Image.Image] = None
+    ) -> Optional[AgentDecision]:
+        """System 1 local fast reflex (<5ms): auto-advance dialog or execute proven cached policy."""
+        is_stuck, outcome, ratio = self.observe_frame(frame, idle_frame=idle_frame)
+        self._pending_observation = (is_stuck, outcome, ratio)
+
+        # Rule A: Dialog Auto-Advance
+        if (
+            self.memory.screen_type == "dialog"
+            and outcome in ("moved", "micro_change", "scene_change")
+            and not is_stuck
+            and detect_dialog_box_heuristic(frame)
+            and self._consecutive_fast_dialog < 5
+        ):
+            self._pending_observation = None
+            self._consecutive_fast_dialog += 1
+            self._consecutive_policy_hits = 0
+            decision = AgentDecision(
+                thought="Đọc nhanh đoạn thoại này nha!",
+                location=self.memory.location,
+                current_subgoal=self.memory.current_subgoal,
+                actions=["A", "A"],
+                screen_type="dialog",
+                is_stuck=False,
+                is_fast_reflex=True,
+            )
+            self.record_decision(decision, observed_outcome=outcome)
+            return decision
+
+        # Rule B: Learned Policy Cache
+        if (
+            self.knowledge_base is not None
+            and not is_stuck
+            and self._consecutive_policy_hits < 2
+            and self.memory.last_visit_count <= 8
+        ):
+            cached = self.knowledge_base.get_cached_policy(
+                self.memory.last_state_hash, self.memory.screen_type
+            )
+            if cached and ",".join(cached) not in self.memory.blocked_actions_here:
+                self._pending_observation = None
+                self._consecutive_policy_hits += 1
+                self._consecutive_fast_dialog = 0
+                decision = AgentDecision(
+                    thought="Chỗ này mình nhớ bài rồi, đi lẹ luôn!",
+                    location=self.memory.location,
+                    current_subgoal=self.memory.current_subgoal,
+                    actions=cached,
+                    screen_type=self.memory.screen_type,
+                    is_stuck=False,
+                    is_fast_reflex=True,
+                )
+                self.record_decision(decision, observed_outcome=outcome)
+                return decision
+
+        self._consecutive_fast_dialog = 0
+        self._consecutive_policy_hits = 0
+        return None
+
+    def _consume_observation(
+        self, frame: Image.Image, skip_delta_update: bool = False
+    ) -> Tuple[bool, str, float]:
+        if self._pending_observation is not None:
+            obs = self._pending_observation
+            self._pending_observation = None
+            return obs
+        if skip_delta_update:
+            is_stuck = self.memory.stuck_count >= self.anti_stuck_threshold
+            return is_stuck, self.memory.last_outcome, self.memory.last_diff_pct / 100.0
+        return self.observe_frame(frame)
 
     def build_user_prompt(self, is_stuck: bool) -> str:
         return format_memory_prompt(self.memory, is_stuck)
 
+    def _pick_systematic_exploration(self, decision: AgentDecision) -> Optional[List[str]]:
+        untried = list(self.memory.untried_buttons_here)
+        screen = (decision.screen_type or self.memory.screen_type or "overworld").lower()
+
+        if screen in ("naming", "menu", "title"):
+            if "START" in untried:
+                return ["START", "A"]
+            if "B" in untried:
+                return ["B"]
+            if "DOWN" in untried and "RIGHT" in untried:
+                return ["DOWN", "DOWN", "RIGHT", "RIGHT", "A"]
+            for btn in untried:
+                return [btn]
+        else:
+            for d in ("RIGHT", "DOWN", "LEFT", "UP"):
+                if d in untried:
+                    return [d, d, d]
+            if "B" in untried:
+                return ["B"]
+            if "START" in untried:
+                return ["START"]
+        return None
+
     def _apply_anti_stuck_override(self, decision: AgentDecision) -> AgentDecision:
-        """Break memory echo loops by forcing directional exploration when stuck."""
+        """Enforce Tabu Mask on known blocked sequences and systematically explore when stuck."""
+        act_seq = ",".join(decision.actions)
+        if act_seq in self.memory.blocked_actions_here:
+            alt = self._pick_systematic_exploration(decision)
+            if alt is not None and ",".join(alt) not in self.memory.blocked_actions_here:
+                decision.actions = alt
+                decision.thought = "Hướng vừa rồi bị chặn chắc luôn, mình thử nút mới!"
+                decision.lesson = ""
+                return decision
+
         if not decision.is_stuck:
             return decision
 
         prev_actions = self.memory.episodes[-1].get("actions", []) if self.memory.episodes else []
         only_non_dir = all(btn not in _DIRECTIONAL_BUTTONS for btn in decision.actions)
         if decision.actions == prev_actions or only_non_dir:
-            pattern = _EXPLORE_PATTERNS[self.memory.step_count % len(_EXPLORE_PATTERNS)]
-            decision.actions = list(pattern)
-            decision.thought = "Bị kẹt chỗ cũ rồi, mình thử đi hướng khác khám phá xem sao!"
+            systematic = self._pick_systematic_exploration(decision)
+            if systematic is not None:
+                decision.actions = systematic
+            else:
+                pattern = _EXPLORE_PATTERNS[self.memory.step_count % len(_EXPLORE_PATTERNS)]
+                decision.actions = list(pattern)
+            decision.thought = "Bị kẹt chỗ cũ rồi, mình thử hướng khác khám phá xem sao!"
             decision.lesson = ""
         return decision
 
     def record_decision(self, decision: AgentDecision, observed_outcome: str = "moved") -> None:
+        self._prev_stuck_count = self.memory.stuck_count
         self.memory.step_count += 1
         prev_location = self._last_location or self.memory.location
         self.memory.location = decision.location
         self.memory.current_subgoal = decision.current_subgoal
+        self.memory.screen_type = decision.screen_type
 
         if (
             decision.completed_milestone
@@ -417,9 +811,32 @@ class BaseGameAgent:
         self.memory.episodes = self.memory.episodes[-5:]
 
         self.memory.history.extend(decision.actions)
-        self.memory.history = self.memory.history[-self.max_history * 2:]
+        self.memory.history = self.memory.history[-self.max_history * 2 :]
+
+        tag = "reflex" if decision.is_fast_reflex else "llm"
+        if decision.is_fast_reflex:
+            user_summary = f"[System 1 phản xạ nhanh | {decision.location}] Trước: {observed_outcome}"
+        else:
+            user_summary = (
+                f"[Lượt #{self.memory.step_count} | {decision.location}] "
+                f"Trước: {observed_outcome} ({self.memory.last_diff_pct:.1f}%), qua {self.memory.last_visit_count} lần"
+            )
+        assistant_json = json.dumps(
+            {
+                "screen_type": decision.screen_type,
+                "actions": decision.actions,
+                "location": decision.location,
+                "subgoal": decision.current_subgoal,
+                "thought": decision.thought,
+            },
+            ensure_ascii=False,
+        )
+        append_session_turn(self.memory, user_summary, assistant_json, tag=tag)
+
         self._last_actions = list(decision.actions)
         self._last_location = decision.location
+        self._last_state_hash = self.memory.last_state_hash
+        self._last_screen_type = decision.screen_type
 
     def decide(self, frame: Image.Image) -> AgentDecision:
         raise NotImplementedError
@@ -436,7 +853,7 @@ class MockAIAgent(BaseGameAgent):
     ]
 
     def decide(self, frame: Image.Image) -> AgentDecision:
-        is_stuck, outcome, _ = self.observe_frame(frame)
+        is_stuck, outcome, _ = self._consume_observation(frame)
         if is_stuck:
             actions = [random.choice(["LEFT", "RIGHT", "B"])]
             thought = "Ôi kẹt tường rồi! Để mình quay xe đi hướng khác thử."
@@ -458,11 +875,11 @@ class MockAIAgent(BaseGameAgent):
 
 
 class QwenVLGameAgent(BaseGameAgent):
-    """Qwen2.5-VL-7B-Instruct agent quantized in 4-bit with bounded vision tokens & SDPA."""
+    """Transformers-based Qwen3-VL / Qwen3.5 / Qwen2.5-VL agent with smart quantization & SDPA."""
 
     def __init__(
         self,
-        model_id: str = "Qwen/Qwen2.5-VL-7B-Instruct",
+        model_id: str = "Qwen/Qwen3-VL-4B-Instruct-FP8",
         game_goal: str = DEFAULT_GAME_GOAL,
         anti_stuck_threshold: int = 2,
         max_history: int = 8,
@@ -477,8 +894,9 @@ class QwenVLGameAgent(BaseGameAgent):
             knowledge_base=knowledge_base,
         )
         import torch
-        from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+        from transformers import AutoProcessor, BitsAndBytesConfig
 
+        self.model_id = model_id
         self.min_pixels = min_pixels
         self.max_pixels = max_pixels
 
@@ -486,33 +904,54 @@ class QwenVLGameAgent(BaseGameAgent):
         compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
         self.compute_dtype_name = "bfloat16" if use_bf16 else "float16"
 
-        bnb_config = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_compute_dtype=compute_dtype,
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_quant_type="nf4",
+        is_fp8 = model_id.upper().endswith("-FP8") or "-FP8" in model_id.upper()
+        env_4bit = os.getenv("LOAD_IN_4BIT")
+        vram_gb = (
+            torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            if torch.cuda.is_available()
+            else 0.0
         )
+        is_large_non_fp8 = (not is_fp8) and any(tag in model_id.upper() for tag in ("7B", "8B", "9B", "14B", "32B"))
+        use_4bit = (
+            env_4bit == "1"
+            if env_4bit is not None
+            else (is_large_non_fp8 and vram_gb < 20.0)
+        )
+
+        load_kwargs: Dict[str, Any] = {"device_map": "auto"}
+        if use_4bit:
+            load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=compute_dtype,
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_quant_type="nf4",
+            )
+        elif not is_fp8:
+            load_kwargs["torch_dtype"] = compute_dtype
+
         self.processor = AutoProcessor.from_pretrained(
             model_id,
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
 
+        try:
+            from transformers import AutoModelForImageTextToText
+
+            model_cls = AutoModelForImageTextToText
+        except ImportError:
+            from transformers import Qwen2_5_VLForConditionalGeneration
+
+            model_cls = Qwen2_5_VLForConditionalGeneration
+
         self.attn_impl = "sdpa"
         try:
-            self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                model_id,
-                quantization_config=bnb_config,
-                device_map="auto",
-                attn_implementation="sdpa",
+            self.model = model_cls.from_pretrained(
+                model_id, attn_implementation="sdpa", **load_kwargs
             )
         except Exception:
             self.attn_impl = "eager"
-            self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                model_id,
-                quantization_config=bnb_config,
-                device_map="auto",
-            )
+            self.model = model_cls.from_pretrained(model_id, **load_kwargs)
         self.model.eval()
 
     def decide(
@@ -525,27 +964,21 @@ class QwenVLGameAgent(BaseGameAgent):
         from qwen_vl_utils import process_vision_info
 
         t0 = time.perf_counter()
-        if skip_delta_update:
-            is_stuck = self.memory.stuck_count >= self.anti_stuck_threshold
-            outcome = self.memory.last_outcome
-        else:
-            is_stuck, outcome, _ = self.observe_frame(frame)
+        is_stuck, outcome, _ = self._consume_observation(frame, skip_delta_update=skip_delta_update)
         vision_frame = frame.convert("RGB") if skip_frame_prep else prepare_ai_vision_frame(frame, draw_grid=True)
         if self.knowledge_base is not None:
             self.refresh_retrieved_knowledge()
-        system_text = build_system_prompt(self.memory.grand_goal)
-        user_text = self.build_user_prompt(is_stuck)
-
-        messages = [
-            {"role": "system", "content": [{"type": "text", "text": system_text}]},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image", "image": vision_frame},
-                    {"type": "text", "text": user_text},
-                ],
-            },
-        ]
+        user_text = (
+            format_turn_prompt(self.memory, is_stuck)
+            if self.memory.session_turns
+            else self.build_user_prompt(is_stuck)
+        )
+        messages = build_chat_messages(
+            self.memory,
+            user_text=user_text,
+            image_item={"type": "image", "image": vision_frame},
+            system_as_list=True,
+        )
 
         text_prompt = self.processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
@@ -562,9 +995,9 @@ class QwenVLGameAgent(BaseGameAgent):
         with torch.inference_mode():
             generated_ids = self.model.generate(
                 **inputs,
-                max_new_tokens=120,
+                max_new_tokens=80,
                 do_sample=True,
-                temperature=0.6,
+                temperature=0.4,
                 use_cache=True,
             )
 
@@ -592,14 +1025,17 @@ class QwenVLGameAgent(BaseGameAgent):
         return decision
 
 
-class RemoteColabAgent(BaseGameAgent):
-    """Calls a remote Qwen2.5-VL FastAPI server running on Google Colab."""
+class VLLMOpenAIGameAgent(BaseGameAgent):
+    """High-speed OpenAI-compatible vLLM dual-model router with rolling session & thinking toggle."""
 
     def __init__(
         self,
-        api_url: str,
+        vllm_base_url: str = "http://127.0.0.1:8001/v1",
+        model_id: str = "Qwen/Qwen3-VL-4B-Instruct-FP8",
+        smart_vllm_base_url: str = "",
+        smart_model_id: str = "Qwen/Qwen3.5-4B",
         game_goal: str = DEFAULT_GAME_GOAL,
-        anti_stuck_threshold: int = 3,
+        anti_stuck_threshold: int = 2,
         max_history: int = 8,
         timeout: int = 30,
         knowledge_base: Optional[SelfLearningKnowledgeBase] = None,
@@ -610,24 +1046,152 @@ class RemoteColabAgent(BaseGameAgent):
             max_history=max_history,
             knowledge_base=knowledge_base,
         )
-        self.api_url = api_url.rstrip("/")
-        self.timeout = timeout
-
-    def decide(self, frame: Image.Image) -> AgentDecision:
         import requests
 
-        is_stuck, outcome, _ = self.observe_frame(frame)
-        retrieved = self.refresh_retrieved_knowledge()
-        vision_frame = prepare_ai_vision_frame(frame, draw_grid=True)
+        self.base_url = vllm_base_url.rstrip("/")
+        self.model_id = model_id
+        self.smart_base_url = smart_vllm_base_url.rstrip("/") if smart_vllm_base_url else ""
+        self.smart_model_id = smart_model_id or model_id
+        self.timeout = timeout
+        self.compute_dtype_name = "vllm-fp8"
+        self.attn_impl = "vllm-paged"
+        self.max_pixels = 320 * 288
+        self._session = requests.Session()
+
+    def decide(
+        self,
+        frame: Image.Image,
+        skip_frame_prep: bool = False,
+        skip_delta_update: bool = False,
+    ) -> AgentDecision:
+        t0 = time.perf_counter()
+        is_stuck, outcome, _ = self._consume_observation(frame, skip_delta_update=skip_delta_update)
+        vision_frame = frame.convert("RGB") if skip_frame_prep else prepare_ai_vision_frame(frame, draw_grid=True)
+        if self.knowledge_base is not None:
+            self.refresh_retrieved_knowledge()
+
+        tier, enable_thinking = choose_model_route(self.memory, is_stuck)
+        if tier == "smart" and self.smart_base_url:
+            target_url = self.smart_base_url
+            target_model = self.smart_model_id
+        else:
+            target_url = self.base_url
+            target_model = self.model_id
+
         buf = io.BytesIO()
         vision_frame.save(buf, format="PNG")
         img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
+        user_text = (
+            format_turn_prompt(self.memory, is_stuck)
+            if self.memory.session_turns
+            else self.build_user_prompt(is_stuck)
+        )
+        messages = build_chat_messages(
+            self.memory,
+            user_text=user_text,
+            image_item={"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
+            system_as_list=False,
+        )
+
+        lower_id = target_model.lower()
+        supports_thinking = ("qwen3.5" in lower_id) or ("thinking" in lower_id)
+        effective_thinking = bool(enable_thinking and supports_thinking)
+
+        payload: Dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "max_tokens": 420 if effective_thinking else 90,
+            "temperature": 0.4,
+        }
+        if supports_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": effective_thinking}
+
+        try:
+            resp = self._session.post(
+                f"{target_url}/chat/completions",
+                json=payload,
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            raw_output = data["choices"][0]["message"]["content"] or ""
+            usage = data.get("usage", {})
+            in_tok = usage.get("prompt_tokens", "?")
+            out_tok = usage.get("completion_tokens", "?")
+            dt = time.perf_counter() - t0
+            print(
+                f"[vLLM:{tier}|think={int(effective_thinking)}] model={target_model} "
+                f"turns={len(self.memory.session_turns)} in={in_tok} out={out_tok} tok in {dt:.2f}s",
+                flush=True,
+            )
+            decision = _parse_decision_json(
+                raw_output,
+                fallback_location=self.memory.location,
+                fallback_subgoal=self.memory.current_subgoal,
+            )
+        except Exception as exc:
+            print(f"[vLLM:{tier}] Request failed ({exc}), using fallback action.", flush=True)
+            decision = AgentDecision(
+                thought="Não vLLM hơi nghẽn xíu, thử bấm A nha!",
+                location=self.memory.location,
+                current_subgoal=self.memory.current_subgoal,
+                actions=["A"],
+                screen_type=self.memory.screen_type,
+            )
+
+        decision.is_stuck = is_stuck
+        decision.model_tier = tier
+        decision.used_thinking = effective_thinking
+        decision = self._apply_anti_stuck_override(decision)
+        self.record_decision(decision, observed_outcome=outcome)
+        return decision
+
+
+class RemoteColabAgent(BaseGameAgent):
+    """Calls a remote FastAPI server running on Google Colab with HTTP Keep-Alive & compact frames."""
+
+    def __init__(
+        self,
+        api_url: str,
+        game_goal: str = DEFAULT_GAME_GOAL,
+        anti_stuck_threshold: int = 2,
+        max_history: int = 8,
+        timeout: int = 30,
+        knowledge_base: Optional[SelfLearningKnowledgeBase] = None,
+    ) -> None:
+        super().__init__(
+            game_goal=game_goal,
+            anti_stuck_threshold=anti_stuck_threshold,
+            max_history=max_history,
+            knowledge_base=knowledge_base,
+        )
+        import requests
+
+        self.api_url = api_url.rstrip("/")
+        self.timeout = timeout
+        self._session = requests.Session()
+
+    def decide(self, frame: Image.Image) -> AgentDecision:
+        is_stuck, outcome, _ = self._consume_observation(frame)
+        retrieved = self.refresh_retrieved_knowledge()
+
+        # Send compact native-resolution PNG; server performs 2x upscale + 3x3 grid overlay
+        native_rgb = frame.convert("RGB")
+        buf = io.BytesIO()
+        native_rgb.save(buf, format="PNG")
+        img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
         payload = {
             "image_b64": img_b64,
+            "needs_frame_prep": True,
             "grand_goal": self.memory.grand_goal,
             "location": self.memory.location,
             "current_subgoal": self.memory.current_subgoal,
+            "screen_type": self.memory.screen_type,
+            "session_id": self.memory.session_id,
+            "session_turns": self.memory.session_turns,
+            "session_summary": self.memory.session_summary,
             "completed_milestones": self.memory.completed_milestones,
             "lessons": self.memory.lessons,
             "retrieved_knowledge": retrieved,
@@ -636,23 +1200,33 @@ class RemoteColabAgent(BaseGameAgent):
             "stuck_count": self.memory.stuck_count,
             "last_outcome": self.memory.last_outcome,
             "last_diff_pct": self.memory.last_diff_pct,
+            "state_hash": self.memory.last_state_hash,
+            "visit_count": self.memory.last_visit_count,
+            "changed_cells": self.memory.last_changed_cells,
+            "blocked_actions": self.memory.blocked_actions_here,
+            "untried_buttons": self.memory.untried_buttons_here,
             "is_stuck": is_stuck,
         }
         try:
-            resp = requests.post(f"{self.api_url}/decide", json=payload, timeout=self.timeout)
+            resp = self._session.post(f"{self.api_url}/decide", json=payload, timeout=self.timeout)
             resp.raise_for_status()
             data = resp.json()
             decision = AgentDecision(
                 thought=str(data.get("thought") or "Đang suy nghĩ nước đi tiếp theo..."),
                 location=str(data.get("location") or self.memory.location),
                 current_subgoal=str(
-                    data.get("current_subgoal") or data.get("notes") or self.memory.current_subgoal
+                    data.get("current_subgoal")
+                    or data.get("subgoal")
+                    or data.get("notes")
+                    or self.memory.current_subgoal
                 ),
                 actions=_sanitize_actions(data.get("actions", ["A"])),
-                screen_type=str(data.get("screen_type", "overworld")).strip().lower() or "overworld",
-                completed_milestone=str(data.get("completed_milestone", "")).strip(),
+                screen_type=str(data.get("screen_type") or self.memory.screen_type or "overworld").strip().lower(),
+                completed_milestone=str(data.get("completed_milestone") or data.get("milestone") or "").strip(),
                 lesson=str(data.get("lesson", "")).strip(),
                 is_stuck=is_stuck,
+                model_tier=str(data.get("model_tier") or "fast"),
+                used_thinking=bool(data.get("used_thinking", False)),
             )
         except Exception as exc:
             print(f"[RemoteColabAgent] Request failed ({exc}), using fallback action.")
@@ -661,6 +1235,7 @@ class RemoteColabAgent(BaseGameAgent):
                 location=self.memory.location,
                 current_subgoal=self.memory.current_subgoal,
                 actions=["A"],
+                screen_type=self.memory.screen_type,
                 is_stuck=is_stuck,
             )
 

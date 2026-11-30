@@ -37,7 +37,10 @@ class StreamConfig:
 
     # AI Agent settings
     colab_api_url: str = field(default_factory=lambda: os.getenv("COLAB_API_URL", ""))
-    model_id: str = field(default_factory=lambda: os.getenv("AI_MODEL_ID", "Qwen/Qwen2.5-VL-7B-Instruct"))
+    vllm_api_url: str = field(default_factory=lambda: os.getenv("VLLM_API_URL", ""))
+    vllm_smart_api_url: str = field(default_factory=lambda: os.getenv("VLLM_SMART_API_URL", ""))
+    model_id: str = field(default_factory=lambda: os.getenv("AI_MODEL_ID", "Qwen/Qwen3-VL-4B-Instruct-FP8"))
+    smart_model_id: str = field(default_factory=lambda: os.getenv("AI_SMART_MODEL_ID", "Qwen/Qwen3.5-4B"))
     max_vision_pixels: int = field(default_factory=lambda: int(os.getenv("MAX_VISION_PIXELS", str(320 * 288))))
     game_goal: str = field(
         default_factory=lambda: os.getenv(
@@ -47,12 +50,17 @@ class StreamConfig:
         )
     )
     use_mock_ai: bool = field(default_factory=lambda: os.getenv("USE_MOCK_AI", "0") == "1")
-    think_interval_frames: int = 15  # ~0.5 seconds at 30fps between AI decisions
-    action_hold_frames: int = 8      # Hold each GameBoy button for ~0.26s
-    action_gap_frames: int = 6       # Gap between button presses
-    anti_stuck_threshold: int = 2    # Trigger override after N identical screenshots
+    think_interval_frames: int = 3   # Settle frames after last button release (~0.1s)
+    action_hold_frames: int = 3      # Hold each button for ~0.10s (snappy GB/GBA input)
+    action_gap_frames: int = 2       # Gap between button presses (~0.07s)
+    anti_stuck_threshold: int = 2    # Trigger override after N blocked turns
     auto_save_interval_sec: int = 180  # Save game + memory every 3 minutes
     max_history_items: int = 8
+
+    # Gentle dynamic turbo for dialog / overworld walking
+    enable_turbo: bool = field(default_factory=lambda: os.getenv("ENABLE_TURBO", "1") == "1")
+    turbo_ticks_fast: int = field(default_factory=lambda: int(os.getenv("TURBO_TICKS_FAST", "4")))
+    turbo_ticks_normal: int = 2
 
     # Stream mode: "preview" (live web preview only, no FFmpeg/MP4), "rtmp" (YouTube Live), "dry_run" (MP4)
     mode: str = field(default_factory=lambda: os.getenv("STREAM_MODE", "preview"))

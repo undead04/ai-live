@@ -1,11 +1,20 @@
-"""Visual delta measurement and 3x3 coordinate grid overlay for AI vision."""
+"""Visual delta measurement, dHash state fingerprinting, dialog detection, and 3x3 grid overlay."""
 
-from typing import Optional, Tuple
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 _GRID_COLS = ("A", "B", "C")
 _GRID_ROWS = ("1", "2", "3")
+
+
+@dataclass
+class VisualDelta:
+    outcome: str
+    raw_ratio: float
+    effective_ratio: float
+    changed_cells: List[str]
 
 
 def compute_changed_ratio(prev_frame: Image.Image, curr_frame: Image.Image) -> float:
@@ -16,10 +25,95 @@ def compute_changed_ratio(prev_frame: Image.Image, curr_frame: Image.Image) -> f
     return float(np.mean(changed))
 
 
+def compute_state_hash(frame: Image.Image) -> str:
+    """Compute a 64-bit perceptual difference hash (dHash) as a 16-char hex string."""
+    gray = np.asarray(
+        frame.convert("L").resize((9, 8), Image.Resampling.BILINEAR),
+        dtype=np.int16,
+    )
+    diff = gray[:, 1:] > gray[:, :-1]
+    bits = 0
+    for val in diff.flatten():
+        bits = (bits << 1) | int(bool(val))
+    return f"{bits:016x}"
+
+
+def hamming_distance(hash_a: str, hash_b: str) -> int:
+    """Compute Hamming distance between two 16-char hex dHashes."""
+    if not hash_a or not hash_b:
+        return 64
+    try:
+        return (int(hash_a, 16) ^ int(hash_b, 16)).bit_count()
+    except ValueError:
+        return 64
+
+
+def measure_idle_noise(frame_a: Optional[Image.Image], frame_b: Optional[Image.Image]) -> float:
+    """Estimate natural animation noise between two settled frames without input."""
+    if frame_a is None or frame_b is None:
+        return 0.0
+    return min(0.05, compute_changed_ratio(frame_a, frame_b))
+
+
+def compute_diff_cells(prev_frame: Image.Image, curr_frame: Image.Image) -> List[str]:
+    """Return up to top 3 grid cells (A1..C3) with the largest visual change."""
+    a = np.asarray(prev_frame.convert("L").resize((80, 72)), dtype=np.int16)
+    b = np.asarray(curr_frame.convert("L").resize((80, 72)), dtype=np.int16)
+    mask = np.abs(a - b) > 12
+    h, w = mask.shape
+    cell_ratios: List[Tuple[float, str]] = []
+    for r_idx, r_lbl in enumerate(_GRID_ROWS):
+        y0 = (h * r_idx) // 3
+        y1 = (h * (r_idx + 1)) // 3
+        for c_idx, c_lbl in enumerate(_GRID_COLS):
+            x0 = (w * c_idx) // 3
+            x1 = (w * (c_idx + 1)) // 3
+            local_ratio = float(np.mean(mask[y0:y1, x0:x1]))
+            if local_ratio > 0.015:
+                cell_ratios.append((local_ratio, f"{c_lbl}{r_lbl}"))
+    cell_ratios.sort(key=lambda item: -item[0])
+    return [lbl for _, lbl in cell_ratios[:3]]
+
+
+def analyze_visual_delta(
+    prev_frame: Optional[Image.Image],
+    curr_frame: Image.Image,
+    idle_noise: float = 0.0,
+) -> VisualDelta:
+    """Classify visual delta into initial / blocked / micro_change / moved / scene_change."""
+    if prev_frame is None:
+        return VisualDelta(
+            outcome="initial",
+            raw_ratio=0.0,
+            effective_ratio=0.0,
+            changed_cells=[],
+        )
+
+    raw_ratio = compute_changed_ratio(prev_frame, curr_frame)
+    effective_ratio = max(0.0, raw_ratio - idle_noise * 1.15)
+    changed_cells = compute_diff_cells(prev_frame, curr_frame)
+
+    if effective_ratio < 0.0025:
+        outcome = "blocked"
+    elif effective_ratio < 0.025:
+        outcome = "micro_change"
+    elif raw_ratio < 0.42:
+        outcome = "moved"
+    else:
+        outcome = "scene_change"
+
+    return VisualDelta(
+        outcome=outcome,
+        raw_ratio=raw_ratio,
+        effective_ratio=effective_ratio,
+        changed_cells=changed_cells,
+    )
+
+
 def classify_visual_delta(
     prev_frame: Optional[Image.Image], curr_frame: Image.Image
 ) -> Tuple[str, float]:
-    """Classify frame change into initial / blocked / moved / scene_change."""
+    """Backward-compatible visual delta classification: initial / blocked / moved / scene_change."""
     if prev_frame is None:
         return "initial", 0.0
     ratio = compute_changed_ratio(prev_frame, curr_frame)
@@ -28,6 +122,28 @@ def classify_visual_delta(
     if ratio < 0.42:
         return "moved", ratio
     return "scene_change", ratio
+
+
+def detect_dialog_box_heuristic(frame: Image.Image) -> bool:
+    """Conservative heuristic for classic GB/GBC/GBA bottom dialog boxes."""
+    gray = np.asarray(frame.convert("L"), dtype=np.uint8)
+    h, w = gray.shape
+    if h < 40 or w < 40:
+        return False
+
+    strip_y0 = int(h * 0.70)
+    strip = gray[strip_y0:, :]
+    bright_frac = float(np.mean(strip >= 190))
+    dark_frac = float(np.mean(strip <= 95))
+
+    # Top border of dialog box typically spans y = 64%..74% with a darker/high-contrast line
+    border_y0 = int(h * 0.64)
+    border_y1 = int(h * 0.75)
+    border_band = gray[border_y0:border_y1, int(w * 0.05) : int(w * 0.95)]
+    row_dark_frac = np.mean(border_band <= 110, axis=1)
+    has_top_border = bool(np.any(row_dark_frac >= 0.45))
+
+    return bright_frac >= 0.42 and 0.02 <= dark_frac <= 0.38 and has_top_border
 
 
 def prepare_ai_vision_frame(frame: Image.Image, draw_grid: bool = True) -> Image.Image:

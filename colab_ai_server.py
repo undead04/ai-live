@@ -35,7 +35,7 @@ class DecideRequest(BaseModel):
 def _load_model_bg() -> None:
     global _agent, _load_error, _loading
     model_id = os.getenv("AI_MODEL_ID", "Qwen/Qwen2.5-VL-7B-Instruct")
-    max_pixels = int(os.getenv("MAX_VISION_PIXELS", str(320 * 240)))
+    max_pixels = int(os.getenv("MAX_VISION_PIXELS", str(320 * 288)))
     print(f"[ColabServer] Loading {model_id} in 4-bit (max_pixels={max_pixels})...", flush=True)
     try:
         _agent = QwenVLGameAgent(model_id=model_id, max_pixels=max_pixels)

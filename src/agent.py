@@ -8,12 +8,19 @@ import json
 import random
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 from PIL import Image
 
 from src.knowledge import SelfLearningKnowledgeBase
 
 VALID_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "A", "B", "L", "R", "START", "SELECT"}
+_DIRECTIONAL_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT"}
+_EXPLORE_PATTERNS = [
+    ["RIGHT", "RIGHT", "UP"],
+    ["DOWN", "DOWN", "LEFT"],
+    ["UP", "UP", "RIGHT"],
+    ["LEFT", "LEFT", "DOWN"],
+]
 
 DEFAULT_GAME_GOAL = (
     "Khám phá thế giới Pokémon, nhận Pokémon khởi đầu, luyện cấp, "
@@ -22,28 +29,31 @@ DEFAULT_GAME_GOAL = (
 
 SYSTEM_PROMPT = """Bạn là một AI VTuber đang livestream tự chơi game GBA/GameBoy (như Pokémon) trên YouTube.
 
-NHIỆM VỤ CỦA BẠN:
-1. Quan sát kỹ ảnh màn hình game hiện tại và đối chiếu với Sổ Tay Hành Trình (mục tiêu lớn, vị trí, cột mốc đã xong, bài học và 5 lượt gần nhất).
-2. Xác định rõ tình huống đang diễn ra trên màn hình:
-   - Màn hình tiêu đề / Intro: Bấm START hoặc A để vào game.
-   - Hộp thoại chữ (Dialog): Bấm A (hoặc B) để đọc tiếp.
-   - Đang ở Menu / Túi đồ ngoài ý muốn: Bấm B để quay lại.
-   - Đang trong trận đấu (Battle): Chọn FIGHT và tung chiêu (bấm A / phím mũi tên).
-   - Đang di chuyển trên bản đồ (Overworld): Đi về phía cửa ra, cầu thang, NPC hoặc mục tiêu trước mắt. Tránh lặp lại hướng vừa bị kẹt.
-3. Viết suy nghĩ nội tâm bằng tiếng Việt tự nhiên, hài hước, lôi cuốn (1-2 câu ngắn) để khán giả đọc trên livestream.
-4. Chọn 1 đến 5 nút bấm tiếp theo hợp lý nhất để tiến gần hơn tới mục tiêu hoàn thành.
+QUY TẮC QUAN TRỌNG NHẤT — NHÌN ẢNH TRƯỚC, BỘ NHỚ SAU:
+- Luôn tin tưởng ẢNH MÀN HÌNH HIỆN TẠI hơn là vị trí cũ trong Sổ Tay.
+- Nếu Sổ Tay cũ ghi "Màn hình tiêu đề" hay "Đọc thông báo", nhưng trong ảnh bạn thấy NHÂN VẬT ĐANG ĐỨNG TRONG PHÒNG/BẢN ĐỒ, phải cập nhật "location" và "screen_type" ngay lập tức!
+
+PHÂN LOẠI MÀN HÌNH (screen_type) & HÀNH ĐỘNG ĐÚNG:
+1. "title" (Màn hình logo game / Start / Intro mở đầu): Bấm START hoặc A.
+2. "dialog" (Có khung hộp thoại chữ trắng/đen ở dưới màn hình): Bấm A (hoặc B) để đọc tiếp.
+3. "overworld" (Thấy nhân vật đứng trong phòng/đường đi và KHÔNG có hộp thoại chữ ở dưới):
+   - TUYỆT ĐỐI KHÔNG đứng yên bấm A liên tục!
+   - BẮT BUỘC chọn 2 đến 4 phím mũi tên (UP, DOWN, LEFT, RIGHT) để di chuyển tới cầu thang, cửa ra, thảm đỏ hoặc NPC.
+4. "menu" (Đang mở túi đồ / Menu ngoài ý muốn): Bấm B để thoát.
+5. "battle" (Đang đấu Pokémon): Chọn FIGHT và tung chiêu (A / phím mũi tên).
 
 Các nút hợp lệ: UP, DOWN, LEFT, RIGHT, A, B, L, R, START, SELECT.
 Quy tắc an toàn: Tuyệt đối chỉ nói về game, không nhắc nội dung nhạy cảm hay xúc phạm.
 
 Trả về DUY NHẤT một JSON hợp lệ (không thêm chữ ngoài JSON):
 {
-  "location": "Vị trí/trạng thái ngắn gọn (vd: Màn hình chính, Phòng ngủ, Ngoài đường, Trận đấu)",
+  "screen_type": "title | dialog | overworld | battle | menu",
+  "location": "Vị trí thực tế trong ảnh (vd: Phòng ngủ, Tầng 1, Thị trấn, Trận đấu)",
   "current_subgoal": "Mục tiêu trước mắt cần làm ngay (tối đa 12 từ)",
-  "completed_milestone": "Cột mốc quan trọng vừa hoàn thành (hoặc chuỗi rỗng \"\" nếu chưa có)",
-  "lesson": "Kinh nghiệm/chướng ngại vừa phát hiện (hoặc \"\" nếu không có)",
+  "completed_milestone": "Cột mốc quan trọng vừa hoàn thành (hoặc \"\" nếu chưa có)",
+  "lesson": "Bài học thật sự mới (hoặc \"\" nếu không có)",
   "thought": "Suy nghĩ nội tâm hài hước bằng tiếng Việt cho khán giả đọc (1-2 câu)",
-  "actions": ["UP", "A"]
+  "actions": ["RIGHT", "RIGHT", "UP"]
 }"""
 
 
@@ -53,6 +63,7 @@ class AgentDecision:
     location: str
     current_subgoal: str
     actions: List[str]
+    screen_type: str = "overworld"
     completed_milestone: str = ""
     lesson: str = ""
     is_stuck: bool = False
@@ -128,6 +139,31 @@ def _sanitize_actions(raw_actions: Any) -> List[str]:
     return actions or ["A"]
 
 
+def _prepare_vision_frame(frame: Image.Image) -> Image.Image:
+    """Upscale small pixel-art screens 2x with NEAREST so Vision-LLM sees crisp details."""
+    rgb = frame.convert("RGB")
+    if rgb.width < 300:
+        return rgb.resize((rgb.width * 2, rgb.height * 2), Image.Resampling.NEAREST)
+    return rgb
+
+
+def _word_tokens(text: str) -> Set[str]:
+    return {tok for tok in re.findall(r"\w+", text.lower()) if len(tok) >= 2}
+
+
+def _is_near_duplicate(text: str, existing: List[str], threshold: float = 0.65) -> bool:
+    t_new = _word_tokens(text)
+    if not t_new:
+        return True
+    for old in existing:
+        t_old = _word_tokens(old)
+        if not t_old:
+            continue
+        if (len(t_new & t_old) / len(t_new | t_old)) >= threshold:
+            return True
+    return False
+
+
 def _parse_decision_json(
     raw_text: str,
     fallback_location: str,
@@ -139,6 +175,7 @@ def _parse_decision_json(
         try:
             data = json.loads(match.group(0))
             thought = str(data.get("thought", "")).strip()
+            screen_type = str(data.get("screen_type", "overworld")).strip().lower() or "overworld"
             location = str(data.get("location", "")).strip() or fallback_location
             subgoal = (
                 str(data.get("current_subgoal") or data.get("notes") or "").strip()
@@ -154,6 +191,7 @@ def _parse_decision_json(
                 location=location,
                 current_subgoal=subgoal,
                 actions=actions,
+                screen_type=screen_type,
                 completed_milestone=milestone,
                 lesson=lesson,
             )
@@ -268,6 +306,20 @@ class BaseGameAgent:
     def build_user_prompt(self, is_stuck: bool) -> str:
         return format_memory_prompt(self.memory, is_stuck)
 
+    def _apply_anti_stuck_override(self, decision: AgentDecision) -> AgentDecision:
+        """Break memory echo loops by forcing directional exploration when stuck."""
+        if not decision.is_stuck:
+            return decision
+
+        prev_actions = self.memory.episodes[-1].get("actions", []) if self.memory.episodes else []
+        only_non_dir = all(btn not in _DIRECTIONAL_BUTTONS for btn in decision.actions)
+        if decision.actions == prev_actions or only_non_dir:
+            pattern = _EXPLORE_PATTERNS[self.memory.step_count % len(_EXPLORE_PATTERNS)]
+            decision.actions = list(pattern)
+            decision.thought = "Bị kẹt chỗ cũ rồi, mình thử đi hướng khác khám phá xem sao!"
+            decision.lesson = ""
+        return decision
+
     def record_decision(self, decision: AgentDecision) -> None:
         self.memory.step_count += 1
         self.memory.location = decision.location
@@ -280,7 +332,7 @@ class BaseGameAgent:
             self.memory.completed_milestones.append(decision.completed_milestone)
             self.memory.completed_milestones = self.memory.completed_milestones[-12:]
 
-        if decision.lesson and decision.lesson not in self.memory.lessons:
+        if decision.lesson and not _is_near_duplicate(decision.lesson, self.memory.lessons):
             self.memory.lessons.append(decision.lesson)
             self.memory.lessons = self.memory.lessons[-5:]
 
@@ -351,11 +403,11 @@ class QwenVLGameAgent(BaseGameAgent):
         self,
         model_id: str = "Qwen/Qwen2.5-VL-7B-Instruct",
         game_goal: str = DEFAULT_GAME_GOAL,
-        anti_stuck_threshold: int = 3,
+        anti_stuck_threshold: int = 2,
         max_history: int = 8,
         knowledge_base: Optional[SelfLearningKnowledgeBase] = None,
         min_pixels: int = 160 * 144,
-        max_pixels: int = 320 * 240,
+        max_pixels: int = 320 * 288,
     ) -> None:
         super().__init__(
             game_goal=game_goal,
@@ -408,6 +460,7 @@ class QwenVLGameAgent(BaseGameAgent):
 
         t0 = time.perf_counter()
         is_stuck = self.update_stuck_state(frame)
+        vision_frame = _prepare_vision_frame(frame)
         if self.knowledge_base is not None:
             self.refresh_retrieved_knowledge()
         system_text = build_system_prompt(self.memory.grand_goal)
@@ -418,7 +471,7 @@ class QwenVLGameAgent(BaseGameAgent):
             {
                 "role": "user",
                 "content": [
-                    {"type": "image", "image": frame},
+                    {"type": "image", "image": vision_frame},
                     {"type": "text", "text": user_text},
                 ],
             },
@@ -464,6 +517,7 @@ class QwenVLGameAgent(BaseGameAgent):
             fallback_subgoal=self.memory.current_subgoal,
         )
         decision.is_stuck = is_stuck
+        decision = self._apply_anti_stuck_override(decision)
         self.record_decision(decision)
         return decision
 
@@ -494,8 +548,9 @@ class RemoteColabAgent(BaseGameAgent):
 
         is_stuck = self.update_stuck_state(frame)
         retrieved = self.refresh_retrieved_knowledge()
+        vision_frame = _prepare_vision_frame(frame)
         buf = io.BytesIO()
-        frame.convert("RGB").save(buf, format="JPEG", quality=85)
+        vision_frame.save(buf, format="PNG")
         img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
         payload = {
@@ -522,6 +577,7 @@ class RemoteColabAgent(BaseGameAgent):
                     data.get("current_subgoal") or data.get("notes") or self.memory.current_subgoal
                 ),
                 actions=_sanitize_actions(data.get("actions", ["A"])),
+                screen_type=str(data.get("screen_type", "overworld")).strip().lower() or "overworld",
                 completed_milestone=str(data.get("completed_milestone", "")).strip(),
                 lesson=str(data.get("lesson", "")).strip(),
                 is_stuck=is_stuck,
@@ -536,5 +592,6 @@ class RemoteColabAgent(BaseGameAgent):
                 is_stuck=is_stuck,
             )
 
+        decision = self._apply_anti_stuck_override(decision)
         self.record_decision(decision)
         return decision

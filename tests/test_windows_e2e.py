@@ -9,7 +9,13 @@ import threading
 import time
 import requests
 
-from src.agent import AgentMemory, build_system_prompt, format_memory_prompt
+from src.agent import (
+    AgentDecision,
+    AgentMemory,
+    BaseGameAgent,
+    build_system_prompt,
+    format_memory_prompt,
+)
 from src.knowledge import SelfLearningKnowledgeBase
 from src.main import run
 
@@ -103,8 +109,39 @@ def test_context_budget() -> None:
     print(f"CONTEXT BUDGET PASS: user_prompt={len(user_prompt)} chars, sys_prompt={len(sys_prompt)} chars")
 
 
+def test_anti_stuck_and_dedup() -> None:
+    """Verify near-duplicate lessons are filtered and stuck loops force directional movement."""
+    tmp_db_dir = tempfile.mkdtemp(prefix="ai_live_dedup_")
+    try:
+        kb = SelfLearningKnowledgeBase(os.path.join(tmp_db_dir, "kb.db"))
+        try:
+            assert kb.add("Màn hình tiêu đề", "Phải đọc tiếp các thông báo quan trọng.", 1) is True
+            assert kb.add("Màn hình tiêu đề", "Nhớ đọc tiếp các thông báo quan trọng!", 2) is False
+            assert kb.count() == 1
+        finally:
+            kb.close()
+
+        agent = BaseGameAgent(anti_stuck_threshold=2)
+        agent.memory.episodes.append({"step": 1, "location": "Phòng", "actions": ["A"], "thought": "t", "outcome": "stuck"})
+        stuck_dec = AgentDecision(
+            thought="Đọc tiếp thông báo",
+            location="Phòng",
+            current_subgoal="Đọc tiếp",
+            actions=["A"],
+            lesson="Lặp lại",
+            is_stuck=True,
+        )
+        fixed = agent._apply_anti_stuck_override(stuck_dec)
+        assert any(b in {"UP", "DOWN", "LEFT", "RIGHT"} for b in fixed.actions), fixed.actions
+        assert fixed.lesson == ""
+        print(f"ANTI-STUCK & DEDUP PASS: override_actions={fixed.actions}")
+    finally:
+        shutil.rmtree(tmp_db_dir, ignore_errors=True)
+
+
 def main() -> None:
     test_context_budget()
+    test_anti_stuck_and_dedup()
     tmp_dir = tempfile.mkdtemp(prefix="ai_live_test_")
     srv, port = start_mock_colab_server()
     try:

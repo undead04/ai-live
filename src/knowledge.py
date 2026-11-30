@@ -5,7 +5,18 @@ import re
 import sqlite3
 import threading
 import time
-from typing import List, Tuple
+from typing import List, Set, Tuple
+
+
+def _tokenize(text: str) -> Set[str]:
+    return {tok for tok in re.findall(r"\w+", text.lower()) if len(tok) >= 2}
+
+
+def _is_similar(a: str, b: str, threshold: float = 0.65) -> bool:
+    ta, tb = _tokenize(a), _tokenize(b)
+    if not ta or not tb:
+        return a.strip().lower() == b.strip().lower()
+    return (len(ta & tb) / len(ta | tb)) >= threshold
 
 
 class SelfLearningKnowledgeBase:
@@ -67,6 +78,13 @@ class SelfLearningKnowledgeBase:
             return False
 
         with self._lock:
+            recent_rows = self._conn.execute(
+                "SELECT content FROM knowledge ORDER BY id DESC LIMIT 30"
+            ).fetchall()
+            for (existing_content,) in recent_rows:
+                if _is_similar(clean_content, existing_content, threshold=0.65):
+                    return False
+
             cur = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO knowledge(location, content, step, created_at)

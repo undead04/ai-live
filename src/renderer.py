@@ -1,7 +1,7 @@
-"""1280x720 Cyber-Gaming livestream renderer with HUD widgets, visual gamepad, and typewriter overlay."""
+"""1280x720 Cyber-Gaming livestream renderer with HUD cards and typewriter overlay."""
 
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import List, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -18,32 +18,6 @@ _BOLD_FONT_CANDIDATES = [
     "C:/Windows/Fonts/segoeuib.ttf",
     "C:/Windows/Fonts/arialbd.ttf",
 ]
-
-_KEY_LABELS: Dict[str, str] = {
-    "UP": "▲ UP",
-    "DOWN": "▼ DN",
-    "LEFT": "◄ LT",
-    "RIGHT": "► RT",
-    "A": "A",
-    "B": "B",
-    "START": "START",
-    "SELECT": "SEL",
-    "L": "L",
-    "R": "R",
-}
-
-_KEY_COLORS: Dict[str, Tuple[int, int, int]] = {
-    "UP": (56, 189, 248),
-    "DOWN": (56, 189, 248),
-    "LEFT": (56, 189, 248),
-    "RIGHT": (56, 189, 248),
-    "A": (52, 211, 153),
-    "B": (251, 113, 133),
-    "START": (192, 132, 252),
-    "SELECT": (167, 139, 250),
-    "L": (251, 191, 36),
-    "R": (251, 191, 36),
-}
 
 
 def _load_font(candidates: List[str], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -167,80 +141,18 @@ class StreamRenderer:
             self._current_thought = thought
             self._revealed_chars = 0
 
-    def _draw_mini_gamepad(
-        self,
-        draw: ImageDraw.ImageDraw,
-        ox: int,
-        oy: int,
-        active_btn: Optional[str],
-    ) -> None:
-        """Draw a stylized mini glowing GameBoy/GBA controller widget."""
-        btn = (active_btn or "").upper()
-        # Mini console shell
-        draw.rounded_rectangle(
-            [ox, oy, ox + 172, oy + 96],
-            radius=12,
-            fill=(10, 15, 28),
-            outline=(38, 55, 84),
-            width=2,
-        )
-
-        # D-Pad center at (ox + 42, oy + 46)
-        cx, cy = ox + 42, oy + 46
-        arm = 16
-        thick = 11
-        dpad_base = (30, 41, 59)
-        dpad_active = (56, 189, 248)
-
-        # Draw D-Pad base cross
-        draw.rounded_rectangle([cx - thick // 2, cy - arm - 4, cx + thick // 2, cy + arm + 4], radius=3, fill=dpad_base)
-        draw.rounded_rectangle([cx - arm - 4, cy - thick // 2, cx + arm + 4, cy + thick // 2], radius=3, fill=dpad_base)
-        # Highlight active direction
-        if btn == "UP":
-            draw.rounded_rectangle([cx - thick // 2, cy - arm - 4, cx + thick // 2, cy - 2], radius=3, fill=dpad_active)
-        elif btn == "DOWN":
-            draw.rounded_rectangle([cx - thick // 2, cy + 2, cx + thick // 2, cy + arm + 4], radius=3, fill=dpad_active)
-        elif btn == "LEFT":
-            draw.rounded_rectangle([cx - arm - 4, cy - thick // 2, cx - 2, cy + thick // 2], radius=3, fill=dpad_active)
-        elif btn == "RIGHT":
-            draw.rounded_rectangle([cx + 2, cy - thick // 2, cx + arm + 4, cy + thick // 2], radius=3, fill=dpad_active)
-        draw.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=(15, 23, 42))
-
-        # B and A buttons (classic angled layout)
-        bx, by = ox + 114, oy + 52
-        ax, ay = ox + 146, oy + 38
-        b_fill = (251, 113, 133) if btn == "B" else (48, 30, 46)
-        b_out = (251, 113, 133) if btn == "B" else (120, 58, 76)
-        a_fill = (52, 211, 153) if btn == "A" else (20, 52, 46)
-        a_out = (52, 211, 153) if btn == "A" else (48, 128, 102)
-
-        draw.ellipse([bx - 13, by - 13, bx + 13, by + 13], fill=b_fill, outline=b_out, width=2)
-        draw.text((bx - 4, by - 7), "B", font=self.font_micro, fill=(10, 15, 28) if btn == "B" else (226, 232, 240))
-
-        draw.ellipse([ax - 13, ay - 13, ax + 13, ay + 13], fill=a_fill, outline=a_out, width=2)
-        draw.text((ax - 4, ay - 7), "A", font=self.font_micro, fill=(10, 15, 28) if btn == "A" else (226, 232, 240))
-
-        # START / SELECT pills at bottom center
-        sel_col = (167, 139, 250) if btn == "SELECT" else (30, 41, 59)
-        st_col = (192, 132, 252) if btn == "START" else (30, 41, 59)
-        draw.rounded_rectangle([ox + 58, oy + 76, ox + 90, oy + 86], radius=4, fill=sel_col, outline=(71, 85, 105), width=1)
-        draw.rounded_rectangle([ox + 96, oy + 76, ox + 128, oy + 86], radius=4, fill=st_col, outline=(71, 85, 105), width=1)
-
     def render(
         self,
         game_frame: Image.Image,
         notes: str,
         recent_actions: List[str],
         status_label: str = "PLAYING",
-        is_stuck: bool = False,
         *,
         step_count: int = 0,
         kb_facts: int = 0,
-        screen_type: str = "overworld",
-        brain_label: str = "QWEN3-4B",
-        turbo_active: bool = False,
+        scene: str = "BATTLE",
+        brain_label: str = "LLM",
         session_turns: int = 0,
-        active_button: Optional[str] = None,
     ) -> bytes:
         self._frame_idx += 1
         # Advance typewriter effect (2 chars per frame at 30fps = 60 chars/sec)
@@ -259,9 +171,9 @@ class StreamRenderer:
         draw.text((52, 25), "LIVE", font=self.font_badge, fill=(255, 255, 255))
 
         draw.text((110, 21), "AI PLAYS POKÉMON", font=self.font_title, fill=(241, 245, 249))
-        draw.text((334, 21), "// NEURAL GAMER", font=self.font_title, fill=(56, 189, 248))
+        draw.text((334, 21), "// CHAMPIONS", font=self.font_title, fill=(56, 189, 248))
 
-        # === LEFT CONSOLE STAGE (648x580 housing) ===
+        # === LEFT CONSOLE STAGE (648x578 housing) ===
         stage_x, stage_y = 28, 64
         stage_w, stage_h = 648, 578
 
@@ -274,7 +186,7 @@ class StreamRenderer:
             width=2,
         )
 
-        # Fit GameBoy (160x144) or GBA (240x160) crisply inside stage
+        # Fit game viewport crisply inside stage
         pad = 14
         src_w, src_h = game_frame.size
         scale = min((stage_w - pad * 2) / max(1, src_w), (stage_h - pad * 2) / max(1, src_h))
@@ -285,14 +197,12 @@ class StreamRenderer:
 
         # Neon border around actual game viewport
         frame_accent = (
-            (239, 68, 68)
-            if is_stuck
-            else (20, 184, 166)
-            if status_label == "NAV-EXPLORE"
-            else (192, 132, 252)
+            (192, 132, 252)
             if status_label == "DEEP-THINK"
-            else (251, 146, 60)
-            if status_label == "BATTLE-3.5"
+            else (251, 191, 36)
+            if status_label == "THINKING"
+            else (148, 163, 184)
+            if status_label == "WAITING"
             else (56, 189, 248)
         )
         draw.rectangle(
@@ -300,7 +210,8 @@ class StreamRenderer:
             outline=frame_accent,
             width=2,
         )
-        scaled_game = game_frame.convert("RGB").resize((game_w, game_h), Image.Resampling.NEAREST)
+        resample = Image.Resampling.NEAREST if src_w <= 320 else Image.Resampling.LANCZOS
+        scaled_game = game_frame.convert("RGB").resize((game_w, game_h), resample)
         canvas.paste(scaled_game, (game_x, game_y))
 
         # Esports HUD corner brackets on the outer console stage
@@ -318,7 +229,7 @@ class StreamRenderer:
             width=1,
         )
         telemetry_items = [
-            ("SCENE", screen_type.upper(), (56, 189, 248)),
+            ("SCENE", scene.upper(), (56, 189, 248)),
             ("BRAIN", brain_label.upper(), (192, 132, 252)),
             ("SESSION", f"{session_turns} TURNS", (52, 211, 153)),
             ("KB", f"{kb_facts} FACTS", (251, 191, 36)),
@@ -335,27 +246,21 @@ class StreamRenderer:
         panel_x = 700
         panel_w = self.width - panel_x - 28
 
-        # Top Status Badge + Telemetry Pills
-        if is_stuck:
-            badge_color = (239, 68, 68)
-            badge_text = "ANTI-STUCK"
-        elif status_label == "FAST-REFLEX":
-            badge_color = (56, 189, 248)
-            badge_text = "FAST-REFLEX"
-        elif status_label == "NAV-EXPLORE":
-            badge_color = (20, 184, 166)
-            badge_text = "NAV-EXPLORE"
+        # Top Status Badge + Step Pill
+        if status_label == "THINKING":
+            badge_color = (251, 191, 36)
+            badge_text = "THINKING"
         elif status_label == "DEEP-THINK":
             badge_color = (192, 132, 252)
             badge_text = "DEEP-THINK"
-        elif status_label == "BATTLE-3.5":
-            badge_color = (251, 146, 60)
-            badge_text = "BATTLE-3.5"
         elif status_label == "PLAYING":
             badge_color = (16, 185, 129)
             badge_text = "PLAYING"
+        elif status_label == "WAITING":
+            badge_color = (148, 163, 184)
+            badge_text = "WAITING"
         else:
-            badge_color = (245, 158, 11)
+            badge_color = (56, 189, 248)
             badge_text = status_label
 
         badge_w = max(144, int(draw.textlength(badge_text, font=self.font_badge)) + 36)
@@ -363,19 +268,11 @@ class StreamRenderer:
         draw.ellipse([panel_x + 12, 30, panel_x + 20, 38], fill=(10, 15, 28))
         draw.text((panel_x + 26, 24), badge_text, font=self.font_badge, fill=(10, 15, 28))
 
-        # Right-side mini telemetry pills (STEP # & TURBO)
-        turbo_text = "TURBO 2x" if turbo_active else "SPEED 1x"
-        turbo_col = (52, 211, 153) if turbo_active else (148, 163, 184)
-        turbo_w = int(draw.textlength(turbo_text, font=self.font_label)) + 24
-        tx_right = panel_x + panel_w - turbo_w
-        draw.rounded_rectangle([tx_right, 20, panel_x + panel_w, 48], radius=7, fill=(15, 23, 42), outline=turbo_col, width=1)
-        draw.text((tx_right + 12, 25), turbo_text, font=self.font_label, fill=turbo_col)
-
         step_text = f"STEP #{step_count}"
         step_w = int(draw.textlength(step_text, font=self.font_label)) + 24
-        sx_right = tx_right - step_w - 10
+        sx_right = panel_x + panel_w - step_w
         if sx_right > panel_x + badge_w + 8:
-            draw.rounded_rectangle([sx_right, 20, sx_right + step_w, 48], radius=7, fill=(15, 23, 42), outline=(51, 65, 85), width=1)
+            draw.rounded_rectangle([sx_right, 20, panel_x + panel_w, 48], radius=7, fill=(15, 23, 42), outline=(51, 65, 85), width=1)
             draw.text((sx_right + 12, 25), step_text, font=self.font_label, fill=(203, 213, 225))
 
         # === CARD 1: MISSION // OBJECTIVE (y = 64..206) ===
@@ -421,7 +318,7 @@ class StreamRenderer:
             if cx + 10 < panel_x + panel_w - 16:
                 draw.rectangle([cx, cy, cx + 8, cy + 22], fill=(192, 132, 252))
 
-        # === CARD 3: GAMEPAD HUD // RECENT INPUTS (y = 528..698) ===
+        # === CARD 3: RECENT ACTIONS (y = 528..698) ===
         input_y, input_h = 528, 170
         draw.rounded_rectangle(
             [panel_x, input_y, panel_x + panel_w, input_y + input_h],
@@ -431,41 +328,23 @@ class StreamRenderer:
             width=2,
         )
         draw.rounded_rectangle([panel_x + 2, input_y + 12, panel_x + 6, input_y + input_h - 12], radius=2, fill=(52, 211, 153))
-        draw.text((panel_x + 20, input_y + 14), "GAMEPAD HUD // COMBO PHÍM", font=self.font_label, fill=(52, 211, 153))
+        draw.text((panel_x + 20, input_y + 14), "NƯỚC ĐI GẦN ĐÂY // RECENT ACTIONS", font=self.font_label, fill=(52, 211, 153))
         draw.line([(panel_x + 20, input_y + 38), (panel_x + panel_w - 20, input_y + 38)], fill=(26, 46, 60), width=1)
 
-        # Mini visual controller on the left of Card 3
-        highlight_btn = active_button or (recent_actions[-1] if recent_actions else None)
-        self._draw_mini_gamepad(draw, panel_x + 20, input_y + 52, highlight_btn)
-
-        # Glowing mechanical keycap combo trail on the right of Card 3 (2 rows x 4 keys)
-        keys_x0 = panel_x + 210
-        keys_y0 = input_y + 52
-        display_keys = recent_actions[-8:]
-        kx, ky = keys_x0, keys_y0
-        for idx, raw_btn in enumerate(display_keys):
-            btn_u = raw_btn.upper()
-            label = _KEY_LABELS.get(btn_u, btn_u)
-            is_newest = idx == len(display_keys) - 1
-            col = _KEY_COLORS.get(btn_u, (52, 211, 153))
-            pill_w = max(62, int(draw.textlength(label, font=self.font_label)) + 20)
-            if kx + pill_w > panel_x + panel_w - 16:
-                kx = keys_x0
-                ky += 46
-                if ky + 38 > input_y + input_h - 8:
-                    break
-            fill_col = col if is_newest else (20, 30, 48)
-            txt_col = (10, 15, 28) if is_newest else (226, 232, 240)
-            border_w = 2 if is_newest else 1
-            draw.rounded_rectangle(
-                [kx, ky, kx + pill_w, ky + 36],
-                radius=8,
-                fill=fill_col,
-                outline=col,
-                width=border_w,
-            )
-            txt_w = draw.textlength(label, font=self.font_label)
-            draw.text((kx + (pill_w - txt_w) / 2, ky + 9), label, font=self.font_label, fill=txt_col)
-            kx += pill_w + 8
+        display_actions = recent_actions[-4:]
+        if not display_actions:
+            draw.text((panel_x + 20, input_y + 54), "Đang chờ nước đi đầu tiên...", font=self.font_small, fill=(148, 163, 184))
+        else:
+            newest_idx = len(display_actions) - 1
+            for idx, act in enumerate(display_actions):
+                is_newest = idx == newest_idx
+                prefix = "▶ " if is_newest else "• "
+                col = (52, 211, 153) if is_newest else (203, 213, 225)
+                line_text = f"{prefix}{act}"
+                if draw.textlength(line_text, font=self.font_small) > panel_w - 44:
+                    while len(line_text) > 4 and draw.textlength(line_text + "…", font=self.font_small) > panel_w - 44:
+                        line_text = line_text[:-1]
+                    line_text += "…"
+                draw.text((panel_x + 20, input_y + 50 + idx * 28), line_text, font=self.font_small, fill=col)
 
         return canvas.tobytes()

@@ -1,16 +1,15 @@
 [project]
 name = "ai-live"
 version = "0.1.0"
-description = "AI plays GBA/GameBoy games and livestreams to YouTube Live with Colab Vision-LLM"
+description = "AI plays Pokémon battles and livestreams to YouTube Live"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "pyboy>=2.4.0",
     "pillow>=10.0.0",
     "numpy>=1.26.0",
     "requests>=2.31.0",
     "imageio-ffmpeg>=0.5.1",
-    "torch>=2.15.0",
+    "poke-env>=0.17.0",
 ]
 
 [project.optional-dependencies]

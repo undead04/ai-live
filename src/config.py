@@ -4,15 +4,6 @@ from dataclasses import dataclass, field
 import os
 
 
-def _default_gba_core() -> str:
-    default = (
-        "cores/mgba_libretro.dll"
-        if os.name == "nt"
-        else "/usr/lib/x86_64-linux-gnu/libretro/mgba_libretro.so"
-    )
-    return os.getenv("GBA_CORE_PATH", default)
-
-
 @dataclass
 class StreamConfig:
     # Video output settings (YouTube Live 720p30)
@@ -27,16 +18,21 @@ class StreamConfig:
     youtube_rtmp_base: str = "rtmp://a.rtmp.youtube.com/live2"
     stream_key: str = field(default_factory=lambda: os.getenv("YOUTUBE_STREAM_KEY", ""))
 
-    # Paths (override via env vars for Google Drive persistence or local Windows testing)
-    rom_path: str = field(default_factory=lambda: os.getenv("GAME_ROM_PATH", "roms/pokemon_emerald.gba"))
-    gba_core_path: str = field(default_factory=_default_gba_core)
-    save_state_path: str = field(default_factory=lambda: os.getenv("SAVE_STATE_PATH", "saves/latest.state"))
+    # Persistence & output paths
     memory_path: str = field(default_factory=lambda: os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json"))
     knowledge_db_path: str = field(default_factory=lambda: os.getenv("AI_KNOWLEDGE_DB_PATH", "saves/knowledge.db"))
-    world_map_path: str = field(default_factory=lambda: os.getenv("WORLD_MAP_PATH", "saves/world_map.json"))
     dry_run_output: str = field(default_factory=lambda: os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4"))
 
-    # AI Agent settings
+    # Game backend settings
+    game_backend: str = field(default_factory=lambda: os.getenv("GAME_BACKEND", "dummy"))
+    showdown_format: str = field(default_factory=lambda: os.getenv("SHOWDOWN_FORMAT", "gen9randombattle"))
+    showdown_opponent: str = field(default_factory=lambda: os.getenv("SHOWDOWN_OPPONENT", "heuristic"))
+    showdown_server_url: str = field(
+        default_factory=lambda: os.getenv("SHOWDOWN_SERVER_URL", "ws://localhost:8000/showdown/websocket")
+    )
+    showdown_username: str = field(default_factory=lambda: os.getenv("SHOWDOWN_USERNAME", ""))
+
+    # AI Agent & LLM settings
     colab_api_url: str = field(default_factory=lambda: os.getenv("COLAB_API_URL", ""))
     vllm_api_url: str = field(default_factory=lambda: os.getenv("VLLM_API_URL", ""))
     vllm_smart_api_url: str = field(default_factory=lambda: os.getenv("VLLM_SMART_API_URL", ""))
@@ -46,22 +42,18 @@ class StreamConfig:
     game_goal: str = field(
         default_factory=lambda: os.getenv(
             "GAME_GOAL",
-            "Khám phá thế giới Pokémon, nhận Pokémon khởi đầu, luyện cấp, "
-            "thu thập 8 Huy hiệu Gym và vô địch Liên đoàn Pokémon.",
+            "Thắng càng nhiều trận đấu Pokémon càng tốt, học từ mỗi trận để chơi giỏi hơn.",
         )
     )
     use_mock_ai: bool = field(default_factory=lambda: os.getenv("USE_MOCK_AI", "0") == "1")
-    think_interval_frames: int = 3   # Settle frames after last button release (~0.1s)
-    action_hold_frames: int = 3      # Hold each button for ~0.10s (snappy GB/GBA input)
-    action_gap_frames: int = 2       # Gap between button presses (~0.07s)
-    anti_stuck_threshold: int = 2    # Trigger override after N blocked turns
-    auto_save_interval_sec: int = 180  # Save game + memory every 3 minutes
+    use_local_transformers: bool = field(
+        default_factory=lambda: os.getenv("USE_LOCAL_TRANSFORMERS", "0") == "1"
+    )
+    think_interval_sec: float = field(
+        default_factory=lambda: float(os.getenv("THINK_INTERVAL_SEC", "1.5"))
+    )
+    auto_save_interval_sec: int = 180
     max_history_items: int = 8
-
-    # Gentle dynamic turbo for dialog / overworld walking
-    enable_turbo: bool = field(default_factory=lambda: os.getenv("ENABLE_TURBO", "1") == "1")
-    turbo_ticks_fast: int = field(default_factory=lambda: int(os.getenv("TURBO_TICKS_FAST", "4")))
-    turbo_ticks_normal: int = 2
 
     # Stream mode: "preview" (live web preview only, no FFmpeg/MP4), "rtmp" (YouTube Live), "dry_run" (MP4)
     mode: str = field(default_factory=lambda: os.getenv("STREAM_MODE", "preview"))

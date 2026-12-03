@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI LIVE // ARIA SHOWDOWN</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="broadcast-stage" id="broadcast-stage" data-mood="idle" data-status="PLAYING">
+    <div class="broadcast-body">
+      <!-- Left (~78%): Pure Original Pokémon Showdown Battle Viewport -->
+      <section class="game-column" id="game-column">
+        <iframe
+          id="showdown-frame"
+          src="/showdown-stage"
+          title="Pokémon Showdown Live Battle"
+          allow="autoplay"
+        ></iframe>
+        <img
+          id="game-feed"
+          src="/game.mjpg"
+          alt="Pokémon Battle Fallback"
+        />
+      </section>
+
+      <!-- Right (~22%): Compact Speech Bubble + Reactive Aria PNGTuber -->
+      <aside class="vtuber-column" id="vtuber-column">
+        <div class="speech-zone">
+          <div class="speech-bubble" id="speech-bubble">
+            <div class="speech-header">
+              <span class="speaker-tag" id="speaker-tag">ARIA</span>
+              <div class="speech-meta-right">
+                <div class="brainwave" id="brainwave" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span><span></span>
+                </div>
+                <span class="action-pill" id="action-pill">SẴN SÀNG</span>
+              </div>
+            </div>
+            <div class="speech-text" id="subtitle-text">
+              Hé lô mấy ông, bổn AI 9000 IQ lên sóng rồi đây, nay vào Showdown gáy ez cho cả nhà xem!
+            </div>
+          </div>
+          <div class="speech-tail" aria-hidden="true"></div>
+        </div>
+
+        <div class="vtuber-stage" id="vtuber-stage">
+          <div class="vtuber-halo" id="vtuber-halo"></div>
+          <div class="vtuber-rig" id="vtuber-rig">
+            <img class="vtuber-sprite active" id="sprite-idle" src="/assets/vtuber/idle.png" alt="Aria Idle" onerror="markSpriteMissing('idle')" />
+            <img class="vtuber-sprite" id="sprite-thinking" src="/assets/vtuber/thinking.png" alt="Aria Thinking" onerror="markSpriteMissing('thinking')" />
+            <img class="vtuber-sprite" id="sprite-hype" src="/assets/vtuber/hype.png" alt="Aria Hype" onerror="markSpriteMissing('hype')" />
+            <img class="vtuber-sprite" id="sprite-panic" src="/assets/vtuber/panic.png" alt="Aria Panic" onerror="markSpriteMissing('panic')" />
+            <img class="vtuber-sprite" id="sprite-smug" src="/assets/vtuber/smug.png" alt="Aria Smug" onerror="markSpriteMissing('smug')" />
+            <img class="vtuber-sprite" id="sprite-salty" src="/assets/vtuber/salty.png" alt="Aria Salty" onerror="markSpriteMissing('salty')" />
+            <img class="vtuber-sprite" id="sprite-ko" src="/assets/vtuber/ko.png" alt="Aria KO" onerror="markSpriteMissing('ko')" />
+
+            <!-- SVG Fallback Silhouette (if PNG sprites are absent) -->
+            <svg class="vtuber-fallback" id="vtuber-fallback" viewBox="0 0 240 260" aria-hidden="true">
+              <defs>
+                <linearGradient id="cyberHood" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#1e293b" />
+                  <stop offset="100%" stop-color="#312e81" />
+                </linearGradient>
+              </defs>
+              <path d="M50 260 C55 185, 85 165, 120 165 C155 165, 185 185, 190 260 Z" fill="url(#cyberHood)" stroke="#38bdf8" stroke-width="3" />
+              <circle cx="120" cy="105" r="46" fill="#fde6d8" stroke="#38bdf8" stroke-width="2" />
+              <path d="M70 105 C70 55, 170 55, 170 105 C165 72, 75 72, 70 105 Z" fill="#e2e8f0" />
+              <circle cx="102" cy="108" r="6" fill="#38bdf8" />
+              <circle cx="138" cy="108" r="6" fill="#38bdf8" />
+              <path d="M110 128 Q120 136 130 128" fill="none" stroke="#0f172a" stroke-width="3" stroke-linecap="round" />
+            </svg>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Hidden Demo Sandbox Drawer (Press D to open/close) -->
+  <aside class="demo-drawer" id="demo-drawer" aria-hidden="true">
+    <div class="demo-head">
+      <span>🎛 ARIA SANDBOX (D) • M: Âm thanh • V: Đổi MJPEG • F: Toàn màn hình</span>
+      <button type="button" onclick="resumeLive()">▶ QUAY LẠI LIVE</button>
+    </div>
+    <div class="demo-buttons">
+      <button type="button" onclick="triggerDemo('idle')">😌 Idle</button>
+      <button type="button" onclick="triggerDemo('thinking')">🤔 Thinking</button>
+      <button type="button" onclick="triggerDemo('hype')">⚡ Hype</button>
+      <button type="button" onclick="triggerDemo('panic')">😱 Panic</button>
+      <button type="button" onclick="triggerDemo('smug')">😏 Smug</button>
+      <button type="button" onclick="triggerDemo('salty')">😤 Salty</button>
+      <button type="button" onclick="triggerDemo('ko')">💀 KO</button>
+      <button type="button" onclick="toggleSound()">🔊 Bật/Tắt Âm Thanh (M)</button>
+      <button type="button" onclick="toggleGameMode()">🖼 Chuyển Showdown / MJPEG (V)</button>
+    </div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

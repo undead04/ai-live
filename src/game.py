@@ -38,6 +38,21 @@ class BaseGame:
     def result(self) -> Optional[Tuple[bool, str]]:
         return None
 
+    def battle_log(self) -> str:
+        return ""
+
+    def set_tactical_context(self, context: Dict[str, Any]) -> None:
+        """Optional hook to pass high-level agent context (e.g. team_plan) to the adapter."""
+        _ = context
+
+    def battle_telemetry(self) -> Dict[str, Any]:
+        """Optional hook returning end-of-battle opponent telemetry for team_profiles."""
+        return {}
+
+    def get_battle_protocol(self) -> Optional[Dict[str, Any]]:
+        """Optional hook returning live Showdown-compatible battle protocol state for rich web viewers."""
+        return None
+
     def close(self) -> None:
         pass
 
@@ -77,12 +92,15 @@ class DummyBattleGame(BaseGame):
         "move:Protect": (0, "Bảo Vệ"),
     }
 
-    def __init__(self) -> None:
+    def __init__(self, tag_prefix: str = "") -> None:
         self._lock = threading.RLock()
         self._font_title = _load_font(_FONT_CANDIDATES, 22)
         self._font_body = _load_font(_BODY_FONT_CANDIDATES, 17)
         self._font_small = _load_font(_BODY_FONT_CANDIDATES, 14)
+        self._tag_prefix = str(tag_prefix or "")
         self.battle_count = 0
+        self._battle_id = ""
+        self._protocol_lines: List[str] = []
         self.reset()
 
     def reset(self) -> Observation:
@@ -100,6 +118,20 @@ class DummyBattleGame(BaseGame):
             self.done = False
             self.won = False
             self.last_log = f"Trận #{self.battle_count}: {self.active_name} đối đầu {self.enemy_name}!"
+            self._battle_id = f"{self._tag_prefix}dummy-{self.battle_count}"
+            self._protocol_lines = [
+                "|gametype|singles",
+                "|player|p1|Aria|dawn|",
+                "|player|p2|Đối Thủ|red|",
+                "|teamsize|p1|2",
+                "|teamsize|p2|1",
+                "|gen|9",
+                "|tier|[Gen 9] Demo Battle",
+                "|start",
+                "|switch|p1a: Pikachu|Pikachu, L50|100/100",
+                f"|switch|p2a: {self.enemy_name}|{self.enemy_name}, L50|{self.enemy_hp}/{self.enemy_max_hp}",
+                "|turn|1",
+            ]
             return self.observe()
 
     def _legal_actions(self) -> List[str]:
@@ -125,7 +157,11 @@ class DummyBattleGame(BaseGame):
                 text=text,
                 legal_actions=self._legal_actions(),
                 done=self.done,
-                info={"turn": self.turn, "battle": self.battle_count},
+                info={
+                    "turn": self.turn,
+                    "battle": self.battle_count,
+                    "battle_tag": self._battle_id,
+                },
             )
 
     def step(self, action: str) -> Observation:
@@ -143,40 +179,77 @@ class DummyBattleGame(BaseGame):
                 if target in self.player_team and self.player_team[target]["hp"] > 0:
                     self.active_name = target
                     events.append(f"Đổi sang {target}!")
+                    tmon = self.player_team[target]
+                    self._protocol_lines.append(
+                        f"|switch|p1a: {target}|{target}, L50|{tmon['hp']}/{tmon['max_hp']}"
+                    )
             elif chosen == "move:Protect":
                 protected = True
                 events.append(f"{self.active_name} dùng Protect!")
+                self._protocol_lines.append(
+                    f"|move|p1a: {self.active_name}|Protect|p1a: {self.active_name}"
+                )
+                self._protocol_lines.append(f"|-singleturn|p1a: {self.active_name}|Protect")
             else:
                 base_dmg, _ = self._MOVES.get(chosen, (20, chosen))
                 dmg = max(8, base_dmg + random.randint(-6, 8))
                 self.enemy_hp = max(0, self.enemy_hp - dmg)
-                events.append(f"{self.active_name} tung {chosen.split(':', 1)[1]} (-{dmg} HP địch).")
+                move_name = chosen.split(":", 1)[1]
+                events.append(f"{self.active_name} tung {move_name} (-{dmg} HP địch).")
+                self._protocol_lines.append(
+                    f"|move|p1a: {self.active_name}|{move_name}|p2a: {self.enemy_name}"
+                )
+                if self.enemy_hp <= 0:
+                    self._protocol_lines.append(f"|-damage|p2a: {self.enemy_name}|0 fnt")
+                    self._protocol_lines.append(f"|faint|p2a: {self.enemy_name}")
+                else:
+                    self._protocol_lines.append(
+                        f"|-damage|p2a: {self.enemy_name}|{self.enemy_hp}/{self.enemy_max_hp}"
+                    )
 
             if self.enemy_hp <= 0:
                 self.done = True
                 self.won = True
                 self.last_log = " ".join(events) + f" {self.enemy_name} gục ngã! Chiến thắng!"
+                self._protocol_lines.append("|win|Aria")
             else:
                 enemy_move = random.choice(["Flamethrower", "Dragon Claw", "Crunch"])
+                self._protocol_lines.append(
+                    f"|move|p2a: {self.enemy_name}|{enemy_move}|p1a: {self.active_name}"
+                )
                 if protected:
                     events.append(f"{self.enemy_name} dùng {enemy_move} nhưng bị Protect chặn đứng!")
+                    self._protocol_lines.append(f"|-activate|p1a: {self.active_name}|move: Protect")
                 else:
                     edmg = random.randint(14, 28)
                     mon = self.player_team[self.active_name]
                     mon["hp"] = max(0, mon["hp"] - edmg)
                     events.append(f"{self.enemy_name} phản công {enemy_move} (-{edmg} HP).")
                     if mon["hp"] <= 0:
+                        self._protocol_lines.append(f"|-damage|p1a: {self.active_name}|0 fnt")
+                        self._protocol_lines.append(f"|faint|p1a: {self.active_name}")
                         alive = [n for n, m in self.player_team.items() if m["hp"] > 0]
                         if alive:
                             self.active_name = alive[0]
                             events.append(f"{self.active_name} ra sân tiếp ứng!")
+                            nmon = self.player_team[self.active_name]
+                            self._protocol_lines.append(
+                                f"|switch|p1a: {self.active_name}|{self.active_name}, L50|{nmon['hp']}/{nmon['max_hp']}"
+                            )
                         else:
                             self.done = True
                             self.won = False
                             events.append("Đội hình đã kiệt sức! Thua trận.")
+                            self._protocol_lines.append("|win|Đối Thủ")
+                    else:
+                        self._protocol_lines.append(
+                            f"|-damage|p1a: {self.active_name}|{mon['hp']}/{mon['max_hp']}"
+                        )
                 self.last_log = " ".join(events)
 
             self.turn += 1
+            if not self.done:
+                self._protocol_lines.append(f"|turn|{self.turn}")
             return Observation(
                 text=self.last_log,
                 legal_actions=[] if self.done else self._legal_actions(),
@@ -192,6 +265,20 @@ class DummyBattleGame(BaseGame):
                 self.won,
                 f"Trận #{self.battle_count} ({self.active_name} vs {self.enemy_name}) kết thúc sau {self.turn - 1} lượt: {self.last_log}",
             )
+
+    def battle_log(self) -> str:
+        with self._lock:
+            return self.last_log
+
+    def get_battle_protocol(self) -> Optional[Dict[str, Any]]:
+        """Return Showdown-compatible battle protocol lines for the live web viewer."""
+        with self._lock:
+            return {
+                "battle_id": self._battle_id,
+                "player_side": "p1",
+                "lines": list(self._protocol_lines),
+                "status_hint": "",
+            }
 
     def get_frame(self) -> Image.Image:
         with self._lock:

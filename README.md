@@ -1,52 +1,138 @@
-# AI Live — Core AI Đấu Pokémon & Livestream YouTube Live
+# AI Live — AI Tự Chơi Pokémon & Livestream 720p30
 
-Core gọn nhẹ cho AI tự suy nghĩ bằng LLM/Vision-LLM, tự rút kinh nghiệm qua Knowledge Base (SQLite FTS5) và phát trực tiếp 720p30 lên **YouTube Live** qua `FFmpeg` (hoặc xem trước trên trình duyệt tại `http://localhost:8080`).
+**AI Live** là hệ thống kết hợp **Bộ tính toán chiến thuật tất định (Python)** + **LLM (`Qwen3.5-9B / 4B`)** để AI tự đấu Pokémon Showdown (hỗ trợ Mega Evolution, Z-Move, Terastallize), tự bình luận tiếng Việt như VTuber và phát trực tiếp 720p30 lên **Web Preview** (`http://localhost:8080`) hoặc **YouTube Live**.
 
-## Cấu trúc thư mục
-- [src/config.py](src/config.py): Cấu hình stream (`1280x720 @ 30fps`), RTMP YouTube, đường dẫn lưu memory/KB, backend AI.
-- [src/llm.py](src/llm.py): Các client LLM thống nhất (`VLLMOpenAIClient`, `TransformersQwenClient`, `RemoteColabClient`, `MockLLMClient`) và parser JSON linh hoạt (`parse_json_loose`).
-- [src/knowledge.py](src/knowledge.py): Kho tri thức `SelfLearningKnowledgeBase` dùng SQLite FTS5 để lưu bài học tự rút ra (`record_lesson`), kiến thức cố định (`add_fact`) và cơ chế tăng/giảm điểm tin cậy (`adjust_score`, `reinforce_recent`).
-- [src/agent.py](src/agent.py): `GameAgent` và `AgentMemory` quản lý ngữ cảnh lượt đấu, gọi RAG từ KB, chọn hành động hợp lệ từ `LEGAL_ACTIONS` và học sau kết quả trận đấu (`learn_from_result`).
-- [src/game.py](src/game.py): Interface `BaseGame` + môi trường mô phỏng `DummyBattleGame` để test vòng lặp đấu Pokémon.
-- [src/showdown_game.py](src/showdown_game.py): Adapter `ShowdownGame(BaseGame)` dùng `poke-env` nối Pokémon Showdown (đấu đơn `gen9randombattle`).
-- [scripts/start_showdown.ps1](scripts/start_showdown.ps1): Script tự cài đặt & bật server Pokémon Showdown local trên cổng `8000`.
-- [src/renderer.py](src/renderer.py): Ghép khung hình trận đấu, mục tiêu, suy nghĩ AI (hiệu ứng gõ chữ) và lịch sử nước đi gần đây thành video 1280x720.
-- [src/preview.py](src/preview.py): Web server MJPEG xem live trên trình duyệt.
-- [src/streamer.py](src/streamer.py): Pipeline `FFmpeg` đẩy video RGB24 + audio PCM lên YouTube RTMP hoặc xuất `.mp4` khi chạy `dry_run`.
-- [src/main.py](src/main.py): Vòng lặp chính kết nối `BaseGame`, `GameAgent`, `StreamRenderer`, `LivePreviewServer` và `FFmpegStreamer`.
-- [colab_ai_server.py](colab_ai_server.py) & [colab_ai_server.ipynb](colab_ai_server.ipynb): FastAPI server (`/chat`, `/health`) chạy trên Google Colab GPU.
+---
 
-## Cách chạy nhanh
+## Hệ thống hoạt động như thế nào? (Luồng tổng thể)
 
-### 1. Chạy thử không cần GPU (`--mock`)
-```bash
-uv run python -m src.main --mock
+Thay vì bắt AI tự đoán sát thương hay học thuộc luật chơi bằng chữ, hệ thống chia thành **2 máy phối hợp với nhau**:
+
+```mermaid
+flowchart LR
+    subgraph WIN["Máy Windows (Local)"]
+        SD["Pokémon Showdown Server<br/>(localhost:8000)"] <-->|"WebSocket"| GAME["ShowdownGame + Tầng 1<br/>(tactical_engine.py)"]
+        GAME -->|"Observation gọn<br/>(% HP, OHKO, Top gợi ý)"| AGENT["GameAgent<br/>(agent.py + SQLite KB)"]
+        AGENT -->|"action hợp lệ"| GAME
+        GAME -->|"frame 640x480"| RENDER["StreamRenderer 720p30<br/>-> Preview (:8080) / YouTube"]
+    end
+
+    subgraph COLAB["Google Colab (GPU L4 / T4)"]
+        TUNNEL["Cloudflare Tunnel<br/>(https://*.trycloudflare.com)"] --> API["FastAPI Bridge (:8000)"]
+        API --> VLLM["vLLM (:8001)<br/>Qwen3.5-9B FP8 / 4B"]
+        DRIVE[("Google Drive Cache<br/>ai-live-models")] -.->|"Copy nhanh lần sau"| VLLM
+    end
+
+    AGENT <-->|"POST /chat (JSON)"| TUNNEL
 ```
-Mở `http://localhost:8080` để xem preview trực tiếp. Để test xuất file `.mp4`:
-```bash
-STREAM_MODE=dry_run ENABLE_PREVIEW=0 uv run python -m src.main --mock --max-seconds 15
-```
 
-### 2. Chạy với Pokémon Showdown (local)
-1. Mở một terminal riêng và chạy server Showdown local (tự clone vào `c:\UIT\Lab\game\pokemon-showdown` ở lần đầu):
+### Trong 1 lượt đấu diễn ra chuyện gì?
+1. **Tầng 1 — Python tính trước (`src/tactical_engine.py` & `src/pokedex_knowledge.py`)**:
+   - Tính ước lượng **`% HP`** gây ra và sát thương nhận vào (`CHẮC CHẮN OHKO`, `2HKO`, `3HKO`), hỗ trợ cả **`+mega`**, **`+zmove`**, **`+tera`**.
+   - **Dự báo 2 lượt (Cách B2)**: Kiểm tra con dự bị đã lộ của địch có thể vào đỡ đòn top 1 để đe doạ ngược không, và tính thắng/thua kèo 2HKO theo tốc độ.
+   - **Ẩn luôn các chiêu chắc chắn vô hiệu (0%)** (miễn nhiễm hệ/Ability/Item, chiêu trạng thái vô tác dụng, bẫy/màn chắn đã bật sẵn...) khỏi `LEGAL_ACTIONS` để AI không bao giờ đánh hụt ngớ ngẩn.
+   - Bảo vệ **`win_con`** trong kế hoạch đội hình (trừ điểm đổi `win_con` ra chịu đòn nặng), chống lặp `switch:` 2 lượt liền, và tự quyết định lượt nào cần suy luận sâu (`should_think`).
+2. **Tầng 2 — Agent Loop Cách A (`team_plan` ghim suốt trận) + Long-term Memory có cấu trúc (`src/agent.py`, `src/knowledge.py`)**:
+   - **Lượt 1 & lúc Re-plan**: Python gắn sẵn vai trò 6 Pokémon đội ta đối chiếu team địch (`PHÂN TÍCH VAI TRÒ ĐỘI TA`), lấy bài học nhãn `team_plan` và **1 dòng `HỒ SƠ KIỂU TEAM ĐỊCH`** (từ `team_profiles`) để AI chốt **`team_plan`** (`win_con`, `pivot_support`, `sack`, `strategy`).
+   - **Các lượt sau**: `team_plan` bị **khóa mặc định**, chỉ mở khóa Re-plan khi có biến cố lớn (Win-Con gãy/dưới 20% HP, địch lộ con khắc chế Win-Con, hoặc vào Endgame).
+   - **Prompt gọn nhẹ**: bỏ `current_subgoal` và `"lesson"` từng lượt, `session_turns[-2:]` chỉ lưu hành động & lời bình, `SỔ TRINH SÁT ĐỊCH` nén con đã ngất thành `[NGẤT]`, bài học trong KB được lọc theo nhãn tình huống (`team_plan`, `hazard`, `setup`, `choice`, `stall`, `endgame`) và chặn tên loài Pokémon riêng lẻ.
+   - **Tốc độ & An toàn**: Lượt thường trả lời nhanh (~2–3s) bằng **Fast Mode**; lượt bước ngoặt dùng **Fast Structured JSON CoT** (~4–7s, viết ngắn 1–2 câu vào `"analysis"` trước `"action"`), luôn ép khớp 100% với `LEGAL_ACTIONS`.
+3. **Luồng hình ảnh 30fps (`src/renderer.py` + `src/preview.py` / `src/streamer.py`)**:
+   - Chạy song song không chờ AI: ghép màn hình trận đấu, thanh trạng thái, suy nghĩ AI và đẩy ra `http://localhost:8080` hoặc YouTube RTMP.
+
+> Muốn xem chi tiết từng luồng (Turn Lifecycle, Battle & Self-Learning, Colab Cache, DoD Eval), xem thêm tại **[docs/architecture/workflows.md](docs/architecture/workflows.md)**.
+
+---
+
+## 4 Workflow sử dụng chính (Làm theo từng bước)
+
+### Workflow 1: Chạy thử ngay trên máy (Không cần GPU, không cần Showdown)
+Dùng để kiểm tra giao diện VTuber Studio và luồng render video:
+```powershell
+.venv\Scripts\python -m src.main --mock
+```
+- Mở trình duyệt vào **`http://localhost:8080`** để xem livestream giả lập.
+- Nếu muốn test xuất ra file video `.mp4`:
+  ```powershell
+  $env:STREAM_MODE="dry_run"; $env:ENABLE_PREVIEW="0"; .venv\Scripts\python -m src.main --mock --max-seconds 15
+  ```
+
+---
+
+### Workflow 2: Bật AI đấu Pokémon Showdown thật với Google Colab GPU
+
+#### Bước 1 — Bật Server AI trên Google Colab
+1. Mở [colab_ai_server.ipynb](colab_ai_server.ipynb) trên Google Colab (khuyên dùng GPU **L4 24GB** để chạy `Qwen/Qwen3.5-9B` FP8; nếu dùng **T4 16GB** notebook tự lùi về `Qwen/Qwen3.5-4B`).
+2. Chạy **Cell 1** (cài dependencies & `git pull` bản mới nhất).
+3. Chạy **Cell 2**:
+   - Lần đầu sẽ tự mount Google Drive và lưu trọng số model vào `/content/drive/MyDrive/ai-live-models` để lần sau khởi động nhanh hơn.
+   - Toàn bộ log chi tiết được ghi vào `/content/logs/` (`vllm.log`, `fastapi.log`, `tunnel.log`).
+   - Chờ đến khi thấy dòng **`PUBLIC URL: https://xxxx.trycloudflare.com`** rồi copy link đó.
+
+#### Bước 2 — Bật Server Pokémon Showdown local (Terminal 1)
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/start_showdown.ps1
 ```
-2. Ở terminal chính, chạy AI đấu với bot trên Showdown (`--mock` hoặc `--colab-url https://<link-colab>`):
-```bash
-uv run python -m src.main --game showdown --mock
-```
-3. Tuỳ chọn đối thủ qua `--opponent heuristic|random|maxpower|human` (mặc định `heuristic`):
-   - Với `--opponent human`, mở `http://localhost:8000` trên trình duyệt rồi thách đấu tên bot được in ra ở terminal ở thể thức `gen9randombattle`.
+*(Lần đầu script sẽ tự clone và cài `pokemon-showdown` vào `c:\UIT\Lab\game\pokemon-showdown`, giữ terminal này chạy nền ở cổng `8000`).*
 
-### 3. Kết nối với Google Colab GPU (`/chat`)
-1. Mở [colab_ai_server.ipynb](colab_ai_server.ipynb) trên Google Colab (GPU T4 hoặc L4), chạy Cell 1 & Cell 2 để lấy Public URL.
-2. Trên máy local, chạy:
-```bash
-uv run python -m src.main --colab-url https://<link-colab-tunnel>
+#### Bước 3 — Chạy AI chiến đấu & xem Live (Terminal 2)
+```powershell
+.venv\Scripts\python -m src.main --game showdown --colab-url https://<link-colab-cua-ban>
 ```
+- Mở **`http://localhost:8080`** để xem AI tự đánh và bình luận trực tiếp.
+- Để phát lên **YouTube Live**: đặt `STREAM_MODE=rtmp` và `YOUTUBE_STREAM_KEY=<key>` rồi chạy lệnh trên.
 
-## Lộ trình phát triển (Pokémon Champions)
-1. **Showdown Adapter (`poke-env`) — Đã xong đấu đơn (`gen9randombattle`)**: [ShowdownGame](src/showdown_game.py) tra cứu chính xác bảng khắc hệ, BP, độ chính xác, PP từ engine Showdown; AI chỉ tập trung suy luận chiến thuật và tự học bài học qua KB.
-2. **Bước tiếp theo — Đấu đôi / VGC (thể thức Champions) & Team Builder**: Hỗ trợ `DoubleBattle` (2 Pokémon cùng ra sân, chọn mục tiêu, Protect/Fake Out/Speed control) và nạp team tự chọn.
-3. **Mở rộng ra ngoài local**: Thử nghiệm server Showdown public hoặc kết nối Pokémon Champions thật qua capture màn hình + điều khiển thực tế.
+---
+
+### Workflow 3: Tự vào web Showdown thách đấu AI (`--opponent human`)
+1. Đảm bảo **Terminal 1** đang chạy `scripts/start_showdown.ps1`.
+2. Ở **Terminal 2**, chạy:
+   ```powershell
+   .venv\Scripts\python -m src.main --game showdown --opponent human --colab-url https://<link-colab-cua-ban>
+   ```
+   *(Hoặc thêm `--mock` nếu chỉ muốn test thách đấu không cần Colab).*
+3. Mở **`http://127.0.0.1:8000`** trên trình duyệt → tìm tên bot được in trong terminal (ví dụ `AILive1234`) và thách đấu thể thức `gen9randombattle`.
+   - **Mẹo nếu trình duyệt báo `"Couldn't connect to server!"`**: bấm **`Retry with HTTP`**, hoặc vào Site Settings của tab đó bật **Insecure content = Allow** (vì server Showdown local chạy `ws://` không SSL).
+
+---
+
+### Workflow 4: Chạy Eval đánh giá hàng loạt & Kiểm tra chuẩn DoD
+Dùng để đo tỷ lệ thắng, độ trễ, tỷ lệ fallback và vệ sinh Knowledge Base (không cần mở giao diện preview):
+
+1. **Test nhanh 2 trận** (kiểm tra kết nối & DoD trước khi chạy lâu):
+   ```powershell
+   .venv\Scripts\python scripts\eval_battles.py --game showdown --opponent heuristic --battles 2 --reset-kb --colab-url https://<link-colab> --trace saves\verify_trace.jsonl --verify
+   ```
+2. **Chạy Eval 20 trận**:
+   ```powershell
+   .venv\Scripts\python scripts\eval_battles.py --game showdown --opponent heuristic --battles 20 --reset-kb --colab-url https://<link-colab> --trace saves\eval_20.jsonl --verify
+   ```
+3. **Các tuỳ chọn chế độ suy nghĩ (dùng được cho cả `src.main` và `eval_battles.py`):**
+   - *Mặc định*: **Adaptive Thinking** bằng Structured JSON CoT (~3,6s/lượt TB).
+   - `--no-thinking`: Tắt hẳn Thinking, chỉ chạy Fast Mode (~2,5s/lượt).
+   - `--native-thinking`: Dùng token `<think>` gốc của Qwen3.5 (chậm hơn, dễ chạm trần token).
+   - `--thinking`: Ép bật Thinking ở mọi lượt.
+4. **Kiểm tra lại file trace bất kỳ lúc nào:**
+   ```powershell
+   .venv\Scripts\python scripts\verify_agent.py --trace saves\eval_20.jsonl --db saves\eval_knowledge.db
+   ```
+
+---
+
+## Cấu trúc mã nguồn theo nhóm chức năng
+
+| Nhóm | File chính | Vai trò |
+| :--- | :--- | :--- |
+| **Game & Tầng 1 chiến thuật** | [src/game.py](src/game.py), [src/showdown_game.py](src/showdown_game.py), [src/pokedex_knowledge.py](src/pokedex_knowledge.py), [src/battle_scouting.py](src/battle_scouting.py), [src/tactical_engine.py](src/tactical_engine.py) | Giao tiếp Showdown, trinh sát địch, tính `% HP`, lọc chiêu vô hiệu, hỗ trợ Mega/Z-Move/Tera |
+| **AI Brain & Memory** | [src/agent.py](src/agent.py), [src/knowledge.py](src/knowledge.py), [src/llm.py](src/llm.py), [src/trace.py](src/trace.py) | Lắp prompt, gọi LLM, ép chọn hành động hợp lệ, lưu SQLite FTS5 & ghi JSONL trace |
+| **Livestream & Preview** | [src/main.py](src/main.py), [src/renderer.py](src/renderer.py), [src/preview.py](src/preview.py), [src/streamer.py](src/streamer.py), [src/config.py](src/config.py) | Vòng lặp 30fps, vẽ HUD VTuber, Web Preview `:8080`, đẩy FFmpeg RTMP |
+| **Colab GPU Server** | [colab_ai_server.py](colab_ai_server.py), [colab_ai_server.ipynb](colab_ai_server.ipynb) | FastAPI `/chat` + vLLM (`Qwen3.5-9B` FP8 / `4B`) + Google Drive cache + Tunnel |
+| **Scripts & Kiểm thử** | [scripts/start_showdown.ps1](scripts/start_showdown.ps1), [scripts/eval_battles.py](scripts/eval_battles.py), [scripts/verify_agent.py](scripts/verify_agent.py), [scripts/gen_map.py](scripts/gen_map.py), [tests/](tests/) | Bật Showdown, chạy Eval/DoD, sinh bản đồ phụ thuộc AST, unit/E2E tests |
+
+---
+
+## Tài liệu kiến trúc & Quy trình phát triển
+- **Giải thích luồng chạy chi tiết (Workflows)**: [docs/architecture/workflows.md](docs/architecture/workflows.md)
+- **Tài liệu kiến trúc hệ thống**: [docs/architecture/README.md](docs/architecture/README.md) & bản đồ phụ thuộc tương tác [docs/architecture_map.html](docs/architecture_map.html)
+- **Tiêu chuẩn DoD cho AI Agent**: [docs/architecture/dod-ai-agent.md](docs/architecture/dod-ai-agent.md)
+- **Quy trình Spec Kit cho tính năng mới**: [AGENTS.md](AGENTS.md) & [.specify/memory/constitution.md](.specify/memory/constitution.md) (`speckit-specify` → `speckit-plan` → `speckit-tasks` → `speckit-implement`).

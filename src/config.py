@@ -21,6 +21,7 @@ class StreamConfig:
     # Persistence & output paths
     memory_path: str = field(default_factory=lambda: os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json"))
     knowledge_db_path: str = field(default_factory=lambda: os.getenv("AI_KNOWLEDGE_DB_PATH", "saves/knowledge.db"))
+    trace_path: str = field(default_factory=lambda: os.getenv("AI_TRACE_PATH", ""))
     dry_run_output: str = field(default_factory=lambda: os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4"))
 
     # Game backend settings
@@ -49,8 +50,20 @@ class StreamConfig:
     use_local_transformers: bool = field(
         default_factory=lambda: os.getenv("USE_LOCAL_TRANSFORMERS", "0") == "1"
     )
+    adaptive_thinking: bool = field(
+        default_factory=lambda: os.getenv("ADAPTIVE_THINKING", "1") == "1"
+    )
+    always_thinking: bool = field(
+        default_factory=lambda: os.getenv("ALWAYS_THINKING", "0") == "1"
+    )
+    native_thinking: bool = field(
+        default_factory=lambda: os.getenv("NATIVE_THINKING", "0") == "1"
+    )
     think_interval_sec: float = field(
         default_factory=lambda: float(os.getenv("THINK_INTERVAL_SEC", "1.5"))
+    )
+    post_battle_delay_sec: float = field(
+        default_factory=lambda: float(os.getenv("POST_BATTLE_DELAY_SEC", "6.0"))
     )
     auto_save_interval_sec: int = 180
     max_history_items: int = 8

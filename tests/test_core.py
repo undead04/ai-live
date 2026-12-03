@@ -1,5 +1,8 @@
 """Core unit and integration tests for KB, JSON parser, GameAgent, DummyBattleGame, and Renderer."""
 
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
 import os
 import sys
 import tempfile
@@ -7,11 +10,24 @@ import tempfile
 # Ensure repo root is importable when running `python tests/test_core.py`
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.agent import GameAgent
+from src.agent import DEFAULT_SYSTEM_PROMPT, GameAgent
+from src.config import StreamConfig
 from src.game import DummyBattleGame
 from src.knowledge import SelfLearningKnowledgeBase
 from src.llm import BaseLLMClient, LLMResult, MockLLMClient, parse_json_loose
+from src.persona import ARIA_PERSONA
+from src.preview import LivePreviewServer, infer_vtuber_mood, resolve_mood_fallback
 from src.renderer import StreamRenderer
+from src.showdown_game import (
+    _build_opponent_username,
+    _extract_protocol_failure_events,
+    _extract_updatesearch_games,
+    _fmt_active_effects,
+    _is_unexpected_opponent_init,
+    _resolve_showdown_username,
+)
+from src.tactical_engine import check_field_noop
+from src.trace import AgentTraceLogger
 
 
 class _GarbageLLMClient(BaseLLMClient):
@@ -135,10 +151,327 @@ def test_renderer_output_size() -> None:
     print("[OK] test_renderer_output_size")
 
 
+def test_aria_persona_and_7_moods() -> None:
+    assert ARIA_PERSONA.name == "Aria"
+    assert ARIA_PERSONA.display_tag == "ARIA"
+    assert "tui" in ARIA_PERSONA.pronouns.lower()
+    assert "bổn ai" in ARIA_PERSONA.pronouns.lower()
+    assert "mấy ông" in ARIA_PERSONA.pronouns.lower()
+    assert "cả nhà" in ARIA_PERSONA.pronouns.lower()
+    assert "9000 iq" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "vd:" not in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "chốt đơn x4 cực cháy" not in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "trung thực" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "cấm lặp" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert ARIA_PERSONA.greeting.strip()
+    assert len(ARIA_PERSONA.win_lines) >= 2
+    assert len(ARIA_PERSONA.loss_lines) >= 2
+    assert len(ARIA_PERSONA.mock_thoughts) >= 3
+
+    # 7 mood inference branches (classic + natural Vietnamese phrasing)
+    assert infer_vtuber_mood("THINKING", "TA: Pikachu HP 80%") == "thinking"
+    assert infer_vtuber_mood("DEEP-THINK", "TA: Pikachu HP 80%") == "thinking"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Giữ nhịp ổn áp.") == "idle"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Chốt đơn x4 cực cháy!") == "hype"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Một hit quá nét, lật kèo đẹp mắt!") == "hype"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 18% | yếu x4", "Ối căng quá!") == "panic"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Thót tim thật sự, phải rút gấp thôi!") == "panic"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", last_won=False) == "panic"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "9000 IQ bắt bài gọn ơ, non lắm!") == "smug"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Đoán trước luôn, chiêu này vô tác dụng rồi!") == "smug"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Trận này nháp thôi, nãy lag quá!", last_won=False) == "salty"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Đen thế, hụt đúng lúc quan trọng!") == "salty"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "404 não bổn AI quá nhiệt, bay màu rồi!") == "ko"
+    assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Đứng hình luôn, chủ lực rụng rồi!") == "ko"
+    # Non-false-positive substring check ("Flash Cannon" must not trigger "non" -> smug)
+    assert infer_vtuber_mood("PLAYING", "ĐỊCH: Magnezone dùng Flash Cannon", "Giữ nhịp ổn áp.") == "idle"
+
+    # Anti-repetition turn hint appears only when session_turns is non-empty
+    ag = GameAgent(llm=MockLLMClient(), knowledge_base=None)
+    msgs_t1 = ag._build_messages("TA: Pikachu HP 100%", ["move:Thunderbolt"], [], None)
+    assert "Lưu ý thoại:" not in msgs_t1[-1]["content"]
+    ag.memory.session_turns.append({"user": "Lượt 1", "assistant": '{"action": "move:Thunderbolt", "thought": "Mở màn nhẹ"}'})
+    msgs_t2 = ag._build_messages("TA: Pikachu HP 80%", ["move:Thunderbolt"], [], None)
+    assert "Lưu ý thoại:" in msgs_t2[-1]["content"]
+
+    # Safe sprite fallback when only core 4 PNGs exist vs all 7 PNGs
+    core_only = {"idle", "thinking", "hype", "panic"}
+    assert resolve_mood_fallback("smug", core_only) == "hype"
+    assert resolve_mood_fallback("salty", core_only) == "panic"
+    assert resolve_mood_fallback("ko", core_only) == "panic"
+    assert resolve_mood_fallback("hype", core_only) == "hype"
+    all_seven = {"idle", "thinking", "hype", "panic", "smug", "salty", "ko"}
+    assert resolve_mood_fallback("smug", all_seven) == "smug"
+    assert resolve_mood_fallback("salty", all_seven) == "salty"
+    assert resolve_mood_fallback("ko", all_seven) == "ko"
+
+    # UI wiring check
+    ui_dir = Path(__file__).resolve().parent.parent / "src" / "preview_ui"
+    html = (ui_dir / "index.html").read_text(encoding="utf-8")
+    js = (ui_dir / "app.js").read_text(encoding="utf-8")
+    for mid in ("sprite-smug", "sprite-salty", "sprite-ko"):
+        assert mid in html
+    assert 'smug: "hype"' in js
+    assert 'salty: "panic"' in js
+    assert 'ko: "panic"' in js
+    print("[OK] test_aria_persona_and_7_moods")
+
+
+def test_stream_naming_and_layout_polish() -> None:
+    orig_delay = os.environ.pop("POST_BATTLE_DELAY_SEC", None)
+    try:
+        assert StreamConfig().post_battle_delay_sec == 6.0
+        os.environ["POST_BATTLE_DELAY_SEC"] = "0"
+        assert StreamConfig().post_battle_delay_sec == 0.0
+    finally:
+        if orig_delay is None:
+            os.environ.pop("POST_BATTLE_DELAY_SEC", None)
+        else:
+            os.environ["POST_BATTLE_DELAY_SEC"] = orig_delay
+
+    assert _resolve_showdown_username("") == "AriaBot"
+    assert _resolve_showdown_username("_AriaCustom") == "AriaCustom"
+    assert _resolve_showdown_username("CustomPlayer123") == "CustomPlayer123"
+    assert len(_resolve_showdown_username("VeryLongShowdownUsernameExceeding18")) <= 18
+    opp = _build_opponent_username()
+    assert opp.startswith("RivalBot") and len(opp) <= 18
+
+    ui_dir = Path(__file__).resolve().parent.parent / "src" / "preview_ui"
+    stage_html = (ui_dir / "showdown_stage.html").read_text(encoding="utf-8")
+    styles_css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+    assert "flex-direction: row" in stage_html
+    assert "arena-pane" in stage_html
+    assert "atQueueEnd" in stage_html
+    assert "pendingSince" in stage_html
+    assert "battle-result-overlay" in stage_html
+    assert "result-bar-fill" in stage_html
+    assert "justify-content: flex-end" in styles_css
+    print("[OK] test_stream_naming_and_layout_polish")
+
+
+def test_concurrent_trace_and_kb_safety() -> None:
+    g2 = DummyBattleGame(tag_prefix="w2-")
+    obs2 = g2.observe()
+    assert obs2.info["battle_tag"] == "w2-dummy-1"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        trace_path = os.path.join(tmpdir, "concurrent_trace.jsonl")
+        db_path = os.path.join(tmpdir, "concurrent_kb.db")
+        tracer = AgentTraceLogger(trace_path, mode="w")
+        kb = SelfLearningKnowledgeBase(db_path)
+        try:
+            def _worker(wid: int) -> None:
+                ep = f"w{wid}-battle-1"
+                tracer.log_session_start(ep, game="dummy", opponent="mock", battle_idx=wid)
+                for turn_idx in range(1, 6):
+                    dec = type(
+                        "_Dec",
+                        (),
+                        {
+                            "action": "move:Thunderbolt",
+                            "used_fallback": False,
+                            "used_thinking": False,
+                            "retrieved_rules": [],
+                            "model": "mock-llm",
+                            "thought": f"Worker {wid} turn {turn_idx}",
+                            "subgoal": "",
+                            "lesson": "",
+                            "raw": "{}",
+                        },
+                    )()
+                    tracer.log_turn(
+                        episode_id=ep,
+                        turn_idx=turn_idx,
+                        obs_text="TA: Pikachu HP 80%",
+                        legal_actions=["move:Thunderbolt"],
+                        decision=dec,
+                        latency_ms=10.0,
+                        battle_idx=wid,
+                    )
+                    kb.record_lesson(
+                        topic="battle",
+                        situation=f"Worker {wid} turn {turn_idx}",
+                        content=f"Bài học tổng quát từ luồng {wid} bước {turn_idx} về ưu tiên tốc độ.",
+                        outcome="reflection",
+                        step=turn_idx,
+                        tag="general",
+                    )
+                    kb.retrieve_with_ids("battle", "tốc độ", limit=2, tags=["general"])
+                kb.record_battle("battle", won=(wid % 2 == 0), summary=f"W{wid}", step=5)
+                kb.record_team_profile("balanced", won=(wid % 2 == 0), opp_turns=5, opp_switches=1)
+                kb.format_team_profile("balanced")
+                tracer.log_battle_end(
+                    episode_id=ep,
+                    won=(wid % 2 == 0),
+                    summary=f"W{wid} finished",
+                    turns=5,
+                    fallbacks=0,
+                    has_scouting=False,
+                    battle_log="T1: OK",
+                    rules_lessons=1,
+                    pending_lessons=0,
+                    duration_sec=0.1,
+                    battle_idx=wid,
+                )
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(_worker, range(1, 5)))
+
+            assert kb.get_battle_stats("battle")["total"] == 4
+        finally:
+            tracer.close()
+            kb.close()
+
+        lines = Path(trace_path).read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 4 * (1 + 5 + 1)
+        for ln in lines:
+            assert isinstance(json.loads(ln), dict)
+    print("[OK] test_concurrent_trace_and_kb_safety")
+
+
+def test_noop_move_masking_and_failure_logs() -> None:
+    from types import SimpleNamespace
+    from poke_env.battle.effect import Effect
+    from poke_env.battle.move import Move
+    from poke_env.battle.pokemon_type import PokemonType
+    from poke_env.battle.status import Status
+
+    def _mon(types, hp=100, status=None, effects=None, ability="overgrow"):
+        return SimpleNamespace(
+            types=types,
+            current_hp_fraction=hp / 100.0,
+            current_hp=hp,
+            max_hp=100,
+            status=status,
+            effects=effects or {},
+            ability=ability,
+        )
+
+    battle = SimpleNamespace(side_conditions={}, opponent_side_conditions={})
+    me_healthy = _mon([PokemonType.GRASS], hp=85)
+
+    assert check_field_noop(Move("leechseed", gen=9), battle, me_healthy, _mon([PokemonType.WATER], effects={Effect.LEECH_SEED: 1}))[0]
+    assert check_field_noop(Move("leechseed", gen=9), battle, me_healthy, _mon([PokemonType.GRASS]))[0]
+    assert not check_field_noop(Move("leechseed", gen=9), battle, me_healthy, _mon([PokemonType.WATER]))[0]
+
+    assert check_field_noop(Move("substitute", gen=9), battle, _mon([PokemonType.GRASS], hp=80, effects={Effect.SUBSTITUTE: 1}), _mon([PokemonType.WATER]))[0]
+    assert check_field_noop(Move("substitute", gen=9), battle, _mon([PokemonType.GRASS], hp=20), _mon([PokemonType.WATER]))[0]
+    assert not check_field_noop(Move("substitute", gen=9), battle, me_healthy, _mon([PokemonType.WATER]))[0]
+
+    assert check_field_noop(Move("taunt", gen=9), battle, me_healthy, _mon([PokemonType.DARK], effects={Effect.TAUNT: 2}))[0]
+    assert check_field_noop(Move("encore", gen=9), battle, me_healthy, _mon([PokemonType.DARK], effects={Effect.ENCORE: 2}))[0]
+    assert check_field_noop(Move("yawn", gen=9), battle, me_healthy, _mon([PokemonType.DARK], effects={Effect.YAWN: 1}))[0]
+    assert check_field_noop(Move("yawn", gen=9), battle, me_healthy, _mon([PokemonType.DARK], status=Status.PAR))[0]
+
+    assert check_field_noop(Move("willowisp", gen=9), battle, me_healthy, _mon([PokemonType.NORMAL], status=Status.PAR))[0]
+    assert check_field_noop(Move("willowisp", gen=9), battle, me_healthy, _mon([PokemonType.FIRE]))[0]
+    assert check_field_noop(Move("thunderwave", gen=9), battle, me_healthy, _mon([PokemonType.GROUND]))[0]
+    assert check_field_noop(Move("thunderwave", gen=9), battle, me_healthy, _mon([PokemonType.ELECTRIC]))[0]
+    assert check_field_noop(Move("spore", gen=9), battle, me_healthy, _mon([PokemonType.GRASS]))[0]
+    assert check_field_noop(Move("toxic", gen=9), battle, me_healthy, _mon([PokemonType.STEEL]))[0]
+    assert not check_field_noop(Move("toxic", gen=9), battle, _mon([PokemonType.POISON], ability="corrosion"), _mon([PokemonType.STEEL]))[0]
+
+    eff_text = _fmt_active_effects(_mon([PokemonType.WATER], effects={Effect.LEECH_SEED: 1, Effect.SUBSTITUTE: 1}))
+    assert "Leech Seed" in eff_text and "Substitute" in eff_text
+
+    msgs = [
+        ["", "move", "p1a: Hydrapple", "Leech Seed", "p2a: Venusaur"],
+        ["", "-immune", "p2a: Venusaur"],
+        ["", "move", "p2a: Venusaur", "Sleep Powder", "p1a: Hydrapple"],
+        ["", "-fail", "p1a: Hydrapple"],
+        ["", "move", "p1a: Charizard", "Fire Blast", "p2a: Blastoise"],
+        ["", "-miss", "p1a: Charizard", "p2a: Blastoise"],
+        ["", "cant", "p1a: Charizard", "par"],
+        ["", "-cant", "p2a: Blastoise", "flinch"],
+    ]
+    events, cursor = _extract_protocol_failure_events(msgs, 0)
+    assert cursor == len(msgs)
+    assert len(events) == 5
+    assert "Leech Seed" in events[0] and "miễn nhiễm" in events[0]
+    assert "Sleep Powder" in events[1] and "thất bại" in events[1]
+    assert "Fire Blast" in events[2] and "đánh hụt" in events[2]
+    assert "Charizard" in events[3] and "tê liệt" in events[3]
+    assert "Blastoise" in events[4] and "flinch" in events[4]
+    events2, cursor2 = _extract_protocol_failure_events(msgs, cursor)
+    assert events2 == [] and cursor2 == cursor
+    print("[OK] test_noop_move_masking_and_failure_logs")
+
+
+def test_viewer_sync_and_stage_html() -> None:
+    import urllib.request
+
+    srv = LivePreviewServer(width=320, height=180, port=18920)
+    srv.start()
+    try:
+        srv.update_battle_protocol({
+            "battle_id": "battle-gen9randombattle-999",
+            "player_side": "p1",
+            "lines": ["|turn|1", "|win|AriaBot"],
+        })
+        assert srv.get_viewer_status()["last_seen_ts"] == 0.0
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.port}/api/battle-protocol?battle_id=&since=0", timeout=2) as r:
+            assert json.loads(r.read().decode("utf-8"))["battle_id"] == "battle-gen9randombattle-999"
+        assert srv.get_viewer_status()["last_seen_ts"] == 0.0
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{srv.port}/api/battle-protocol?battle_id=battle-gen9randombattle-999&since=0&viewer_battle_id=battle-gen9randombattle-999&viewer_ended=1&viewer_busy=0",
+            timeout=2,
+        ) as r:
+            assert r.status == 200
+        vs = srv.get_viewer_status()
+        assert vs["last_seen_ts"] > 0.0
+        assert vs["battle_id"] == "battle-gen9randombattle-999"
+        assert vs["ended"] is True and vs["busy"] is False
+    finally:
+        srv.stop()
+
+    stage_html = (Path(__file__).resolve().parents[1] / "src" / "preview_ui" / "showdown_stage.html").read_text(encoding="utf-8")
+    assert "waitedEnough" not in stage_html
+    assert "getQueueBacklog" in stage_html
+    assert "syncAnimationSpeed" in stage_html
+    assert "updateAcceleration" in stage_html
+    assert "20000" in stage_html
+    assert "viewer_battle_id" in stage_html and "viewer_ended" in stage_html and "viewer_busy" in stage_html
+    print("[OK] test_viewer_sync_and_stage_html")
+
+
+def test_showdown_stale_battle_guards() -> None:
+    assert _extract_updatesearch_games(
+        '|updatesearch|{"searching":[],"games":{"battle-gen9randombattle-101":"[Gen 9] Random Battle"}}'
+    ) == ["battle-gen9randombattle-101"]
+    assert _extract_updatesearch_games('|updatesearch|{"searching":[],"games":null}') == []
+    assert _extract_updatesearch_games("|updatesearch|not-json") == []
+
+    stale_msgs = [
+        [">battle-gen9randombattle-101"],
+        ["", "init", "battle"],
+        ["", "player", "p1", "AriaBot", "1", ""],
+        ["", "player", "p2", "RivalBot13", "1", ""],
+    ]
+    assert _is_unexpected_opponent_init(stale_msgs, "RivalBot23") is True
+    assert _is_unexpected_opponent_init(stale_msgs, "rivalbot13") is False
+
+    fresh_msgs = [
+        [">battle-gen9randombattle-102"],
+        ["", "init", "battle"],
+        ["", "player", "p1", "AriaBot", "1", ""],
+        ["", "player", "p2", "RivalBot23", "1", ""],
+    ]
+    assert _is_unexpected_opponent_init(fresh_msgs, "rivalbot23") is False
+    print("[OK] test_showdown_stale_battle_guards")
+
+
 if __name__ == "__main__":
     test_knowledge_base()
     test_parse_json_loose()
     test_agent_and_dummy_battle_loop()
     test_agent_fallback_on_garbage()
     test_renderer_output_size()
+    test_aria_persona_and_7_moods()
+    test_stream_naming_and_layout_polish()
+    test_concurrent_trace_and_kb_safety()
+    test_noop_move_masking_and_failure_logs()
+    test_viewer_sync_and_stage_html()
+    test_showdown_stale_battle_guards()
     print("ALL CORE TESTS PASSED!")

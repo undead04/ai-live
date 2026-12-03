@@ -7,9 +7,12 @@ import json
 import os
 import random
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional
 from PIL import Image
+
+from src.persona import DEFAULT_PERSONA
 
 
 @dataclass
@@ -122,7 +125,16 @@ class VLLMOpenAIClient(BaseLLMClient):
         self.timeout = timeout
         self.compute_dtype_name = "vllm"
         self.attn_impl = "vllm-paged"
-        self._session = requests.Session()
+        self._local = threading.local()
+
+    def _get_session(self):
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            import requests
+
+            sess = requests.Session()
+            self._local.session = sess
+        return sess
 
     def chat(
         self,
@@ -145,10 +157,11 @@ class VLLMOpenAIClient(BaseLLMClient):
         supports_thinking = ("qwen3.5" in lower_id) or ("thinking" in lower_id)
         effective_thinking = bool(enable_thinking and supports_thinking)
 
+        thinking_budget = int(os.getenv("THINKING_MAX_TOKENS", "480"))
         payload: Dict[str, Any] = {
             "model": target_model,
             "messages": messages,
-            "max_tokens": max(max_tokens, 700) if effective_thinking else max_tokens,
+            "max_tokens": max(max_tokens, thinking_budget) if effective_thinking else max_tokens,
             "temperature": 0.4,
         }
         if supports_thinking:
@@ -156,31 +169,38 @@ class VLLMOpenAIClient(BaseLLMClient):
         if json_mode and not effective_thinking:
             payload["response_format"] = {"type": "json_object"}
 
-        resp = self._session.post(
+        sess = self._get_session()
+        resp = sess.post(
             f"{target_url}/chat/completions",
             json=payload,
             timeout=self.timeout,
         )
         resp.raise_for_status()
         data = resp.json()
-        raw_output = (data["choices"][0]["message"].get("content") or "").strip()
+        msg = data["choices"][0]["message"]
+        raw_output = (msg.get("content") or "").strip()
 
-        # Retry without thinking if reasoning_content consumed the token budget
+        # Check if reasoning_content already holds a usable JSON action before retrying
         if not raw_output and effective_thinking:
-            retry_payload = dict(payload)
-            retry_payload["max_tokens"] = max_tokens
-            retry_payload["chat_template_kwargs"] = {"enable_thinking": False}
-            if json_mode:
-                retry_payload["response_format"] = {"type": "json_object"}
-            resp = self._session.post(
-                f"{target_url}/chat/completions",
-                json=retry_payload,
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            raw_output = (data["choices"][0]["message"].get("content") or "").strip()
-            effective_thinking = False
+            reasoning_txt = str(msg.get("reasoning_content") or "")
+            parsed_reasoning = parse_json_loose(reasoning_txt) if reasoning_txt else {}
+            if parsed_reasoning.get("action"):
+                raw_output = json.dumps(parsed_reasoning, ensure_ascii=False)
+            else:
+                retry_payload = dict(payload)
+                retry_payload["max_tokens"] = max_tokens
+                retry_payload["chat_template_kwargs"] = {"enable_thinking": False}
+                if json_mode:
+                    retry_payload["response_format"] = {"type": "json_object"}
+                resp = sess.post(
+                    f"{target_url}/chat/completions",
+                    json=retry_payload,
+                    timeout=self.timeout,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                raw_output = (data["choices"][0]["message"].get("content") or "").strip()
+                effective_thinking = False
 
         usage = data.get("usage", {})
         in_tok = usage.get("prompt_tokens", "?")
@@ -367,7 +387,16 @@ class RemoteColabClient(BaseLLMClient):
         self.timeout = timeout
         self.compute_dtype_name = "remote"
         self.attn_impl = "http"
-        self._session = requests.Session()
+        self._local = threading.local()
+
+    def _get_session(self):
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            import requests
+
+            sess = requests.Session()
+            self._local.session = sess
+        return sess
 
     def chat(
         self,
@@ -385,7 +414,7 @@ class RemoteColabClient(BaseLLMClient):
             "max_tokens": max_tokens,
             "tier": tier,
         }
-        resp = self._session.post(f"{self.api_url}/chat", json=payload, timeout=self.timeout)
+        resp = self._get_session().post(f"{self.api_url}/chat", json=payload, timeout=self.timeout)
         resp.raise_for_status()
         data = resp.json()
         return LLMResult(
@@ -399,12 +428,7 @@ class RemoteColabClient(BaseLLMClient):
 class MockLLMClient(BaseLLMClient):
     """Lightweight mock LLM client for offline pipeline & stream testing without GPU."""
 
-    _SAMPLE_THOUGHTS = [
-        "Pha này đọc bài đối thủ hơi khét, tung chiêu áp lực luôn!",
-        "Giữ nhịp trận đấu cẩn thận, đừng để mất lợi thế tốc độ.",
-        "Thử đổi góc đánh xem đối phương có bắt bài không nào!",
-        "Đang tính toán khắc hệ chuẩn chỉ từng lượt đấu đây.",
-    ]
+    _SAMPLE_THOUGHTS = list(DEFAULT_PERSONA.mock_thoughts)
     _SAMPLE_LESSONS = [
         "Ưu tiên chiêu có lợi thế khắc hệ khi đối thủ còn ít máu.",
         "Dùng Protect đúng nhịp giúp đọc chiêu và giữ lợi thế sân.",

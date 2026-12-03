@@ -2,6 +2,7 @@
 
 import os
 import threading
+import time
 from typing import Any, Dict, List, Union
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -25,8 +26,8 @@ class ChatRequest(BaseModel):
 
 def _load_model_bg() -> None:
     global _client, _load_error, _loading
-    model_id = os.getenv("AI_MODEL_ID", "Qwen/Qwen3.5-4B")
-    smart_model_id = os.getenv("AI_SMART_MODEL_ID", "Qwen/Qwen3.5-4B")
+    model_id = os.getenv("AI_MODEL_ID", "Qwen/Qwen3.5-9B")
+    smart_model_id = os.getenv("AI_SMART_MODEL_ID", "Qwen/Qwen3.5-9B")
     vllm_url = os.getenv("VLLM_API_URL", "").strip()
     vllm_smart_url = os.getenv("VLLM_SMART_API_URL", "").strip()
     max_pixels = int(os.getenv("MAX_VISION_PIXELS", str(320 * 288)))
@@ -60,7 +61,10 @@ def _load_model_bg() -> None:
 
 @app.on_event("startup")
 def start_model_loader() -> None:
-    threading.Thread(target=_load_model_bg, daemon=True).start()
+    if os.getenv("VLLM_API_URL", "").strip():
+        _load_model_bg()
+    else:
+        threading.Thread(target=_load_model_bg, daemon=True).start()
 
 
 @app.get("/")
@@ -90,6 +94,7 @@ def chat(req: ChatRequest) -> dict:
     if _loading or _client is None:
         return {"status": "loading", "text": "", "error": "Model is still loading"}
 
+    t0 = time.perf_counter()
     try:
         res = _client.chat(
             req.messages,
@@ -98,6 +103,12 @@ def chat(req: ChatRequest) -> dict:
             max_tokens=req.max_tokens,
             tier=req.tier,
         )
+        ms = int((time.perf_counter() - t0) * 1000)
+        print(
+            f"[Chat] tier={req.tier} thinking={res.used_thinking} "
+            f"latency={ms}ms usage={res.usage}",
+            flush=True,
+        )
         return {
             "text": res.text,
             "model": res.model,
@@ -105,6 +116,7 @@ def chat(req: ChatRequest) -> dict:
             "usage": res.usage,
         }
     except Exception as exc:
+        print(f"[Chat] ERROR: {repr(exc)}", flush=True)
         return {"status": "error", "text": "", "error": repr(exc)}
 
 

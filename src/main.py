@@ -160,6 +160,7 @@ def run(max_seconds: Optional[int] = None, reset_kb: bool = False) -> None:
     latest_thinking_cues: list[str] = []
     latest_action = ""
     latest_thought = DEFAULT_PERSONA.greeting
+    last_thought_shown_at = 0.0
     last_battle_won: Optional[bool] = None
     seen_scout_lines: set[str] = set()
     wins_count = int(stats.get("wins", 0))
@@ -203,7 +204,7 @@ def run(max_seconds: Optional[int] = None, reset_kb: bool = False) -> None:
         )
 
     def _finish_battle_and_reset() -> None:
-        nonlocal ep_turns, ep_fallbacks, ep_has_scouting, ep_start_time, last_battle_won, wins_count, losses_count, latest_thought
+        nonlocal ep_turns, ep_fallbacks, ep_has_scouting, ep_start_time, last_battle_won, wins_count, losses_count, latest_thought, last_thought_shown_at
         res = game.result()
         if res is not None:
             won, summary = res
@@ -220,6 +221,7 @@ def run(max_seconds: Optional[int] = None, reset_kb: bool = False) -> None:
                     losses_count += 1
                     latest_thought = DEFAULT_PERSONA.random_loss_line()
                 renderer.set_thought(latest_thought)
+                last_thought_shown_at = time.monotonic()
                 w_snap = wins_count
                 l_snap = losses_count
 
@@ -305,8 +307,28 @@ def run(max_seconds: Optional[int] = None, reset_kb: bool = False) -> None:
         game.reset()
 
     def think_worker() -> None:
-        nonlocal is_thinking, is_waiting, last_decision_time, brain_label, ep_turns, ep_fallbacks, ep_has_scouting, ep_start_time, latest_obs_text, latest_thinking_cues, latest_action, latest_thought, last_battle_won
+        nonlocal is_thinking, is_waiting, last_decision_time, brain_label, ep_turns, ep_fallbacks, ep_has_scouting, ep_start_time, latest_obs_text, latest_thinking_cues, latest_action, latest_thought, last_thought_shown_at, last_battle_won
         try:
+            if preview is not None and ep_turns > 0:
+                vs = preview.get_viewer_status()
+                if (time.time() - float(vs.get("last_seen_ts") or 0.0)) < 3.0:
+                    turn_sync_deadline = time.monotonic() + max(0.0, config.viewer_turn_sync_timeout_sec)
+                    while not stop_event.is_set() and time.monotonic() < turn_sync_deadline:
+                        vs_now = preview.get_viewer_status()
+                        if (time.time() - float(vs_now.get("last_seen_ts") or 0.0)) >= 3.0:
+                            break
+                        if not bool(vs_now.get("busy")):
+                            break
+                        stop_event.wait(timeout=0.15)
+                    with state_lock:
+                        thought_snap = latest_thought
+                        shown_at_snap = last_thought_shown_at
+                    if shown_at_snap > 0 and not stop_event.is_set():
+                        min_read = min(3.5, max(config.min_subtitle_read_sec, len(thought_snap) * 0.032))
+                        rem_read = min_read - (time.monotonic() - shown_at_snap)
+                        if rem_read > 0:
+                            stop_event.wait(timeout=rem_read)
+
             obs = game.observe()
             if obs.done:
                 _finish_battle_and_reset()
@@ -366,6 +388,7 @@ def run(max_seconds: Optional[int] = None, reset_kb: bool = False) -> None:
                 replan_reason=replan_reason,
                 situation_tags=obs_info.get("situation_tags"),
                 opp_archetype=str(obs_info.get("opp_archetype") or ""),
+                fallback_action=obs_info.get("recommended_action"),
             )
             game.set_tactical_context(
                 {
@@ -392,17 +415,10 @@ def run(max_seconds: Optional[int] = None, reset_kb: bool = False) -> None:
                 needs_replan=needs_replan,
                 replan_reason=replan_reason,
             )
-            step_obs = game.step(decision.action)
-
-            if preview is not None:
-                for bl_line in game.battle_log().splitlines():
-                    if ("lộ Item " in bl_line or "lộ Ability " in bl_line) and bl_line not in seen_scout_lines:
-                        seen_scout_lines.add(bl_line)
-                        preview.push_toast("scout", "🔍 LỘ BÀI ĐỊCH", bl_line)
-
             with state_lock:
                 renderer.set_thought(decision.thought)
                 latest_thought = decision.thought
+                last_thought_shown_at = time.monotonic()
                 latest_action = decision.action
                 latest_thinking_cues = _extract_thinking_cues(obs.text, decision.retrieved_rules)
                 recent_actions.append(decision.action)
@@ -415,6 +431,15 @@ def run(max_seconds: Optional[int] = None, reset_kb: bool = False) -> None:
                 else:
                     brain_label = (decision.model or llm.model_id or "LLM").split("/")[-1].upper()
                 last_decision_time = time.monotonic()
+
+            _push_preview_state("PLAYING")
+            step_obs = game.step(decision.action)
+
+            if preview is not None:
+                for bl_line in game.battle_log().splitlines():
+                    if ("lộ Item " in bl_line or "lộ Ability " in bl_line) and bl_line not in seen_scout_lines:
+                        seen_scout_lines.add(bl_line)
+                        preview.push_toast("scout", "🔍 LỘ BÀI ĐỊCH", bl_line)
 
             if step_obs.done:
                 _finish_battle_and_reset()

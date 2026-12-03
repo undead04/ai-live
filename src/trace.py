@@ -85,6 +85,8 @@ class AgentTraceLogger:
                 "legal_count": len(legal_actions),
                 "action": getattr(decision, "action", ""),
                 "used_fallback": bool(getattr(decision, "used_fallback", False)),
+                "retry_count": int(getattr(decision, "retry_count", 0) or 0),
+                "validation_errors": list(getattr(decision, "validation_errors", []) or []),
                 "used_thinking": bool(getattr(decision, "used_thinking", False)),
                 "think_reason": str(think_reason or ""),
                 "has_team_plan": bool(has_team_plan),

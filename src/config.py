@@ -65,6 +65,12 @@ class StreamConfig:
     post_battle_delay_sec: float = field(
         default_factory=lambda: float(os.getenv("POST_BATTLE_DELAY_SEC", "6.0"))
     )
+    viewer_turn_sync_timeout_sec: float = field(
+        default_factory=lambda: float(os.getenv("VIEWER_TURN_SYNC_TIMEOUT_SEC", "6.0"))
+    )
+    min_subtitle_read_sec: float = field(
+        default_factory=lambda: float(os.getenv("MIN_SUBTITLE_READ_SEC", "2.2"))
+    )
     auto_save_interval_sec: int = 180
     max_history_items: int = 8
 

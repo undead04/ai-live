@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from poke_env.battle.field import Field
 from poke_env.battle.move import Move
 from poke_env.battle.pokemon import Pokemon
 from poke_env.battle.pokemon_type import PokemonType
@@ -17,10 +18,15 @@ from poke_env.player.battle_order import SingleBattleOrder
 
 from src.agent import AgentDecision, GameAgent, _is_garbage_lesson
 from src.llm import BaseLLMClient, LLMResult
-from src.pokedex_knowledge import effective_move_multiplier
+from src.pokedex_knowledge import (
+    compare_speed,
+    effective_move_multiplier,
+    fmt_move_effects,
+)
 from src.showdown_game import _build_label_map
 from src.tactical_engine import (
     analyze_battle_tactics,
+    check_field_noop,
     estimate_damage_pct,
     resolve_mega_profile,
     resolve_z_move_power,
@@ -302,6 +308,111 @@ def test_structured_cot_thinking_does_not_call_native_think() -> None:
     print("[OK] test_structured_cot_thinking_does_not_call_native_think")
 
 
+def test_recharge_safe_handling_and_tera_speed_hazards() -> None:
+    slaking = Pokemon(gen=9, species="slaking")
+    slaking.set_hp("80/100")
+    slaking._terastallized_type = PokemonType.FIRE
+    garchomp = Pokemon(gen=9, species="garchomp")
+    garchomp.set_hp("100/100")
+
+    recharge = Move("recharge", gen=9)
+    mult, note = effective_move_multiplier(recharge, slaking, garchomp)
+    assert mult == 1.0 and "Recharge" in note
+    assert "nạp lại" in fmt_move_effects(recharge).lower()
+    est_rec = estimate_damage_pct(recharge, slaking, garchomp)
+    assert est_rec.ko_tag == "NẠP LẠI"
+
+    battle_rec = SimpleNamespace(
+        turn=6,
+        active_pokemon=slaking,
+        opponent_active_pokemon=garchomp,
+        team={"slaking": slaking},
+        opponent_team={"garchomp": garchomp},
+        weather={},
+        fields={},
+        side_conditions={},
+        opponent_side_conditions={},
+    )
+    assert check_field_noop(recharge, battle_rec, slaking, garchomp) == (False, "")
+    rec_rep = analyze_battle_tactics(battle_rec, {"move:recharge": SingleBattleOrder(recharge)})
+    assert rec_rep.filtered_legal_actions == ["move:recharge"]
+
+    # Trick Room & Tailwind speed inversion / boost
+    slow_wall = Pokemon(gen=9, species="snorlax")  # Base Spe 30
+    fast_mon = Pokemon(gen=9, species="jolteon")   # Base Spe 130
+    tr_battle = SimpleNamespace(
+        fields={Field.TRICK_ROOM: 3},
+        side_conditions={},
+        opponent_side_conditions={},
+    )
+    assert "Ta có lợi thế" in compare_speed(slow_wall, fast_mon, battle=tr_battle)
+    tw_battle = SimpleNamespace(
+        fields={},
+        side_conditions={SideCondition.TAILWIND: 3},
+        opponent_side_conditions={},
+    )
+    slow_wall_mid = Pokemon(gen=9, species="machamp")  # Base 55 -> 110 eff under Tailwind vs Base 80
+    mid_opp = Pokemon(gen=9, species="venusaur")       # Base 80
+    assert "Ta có lợi thế" in compare_speed(slow_wall_mid, mid_opp, battle=tw_battle)
+
+    # Tera Type label + smooth heal (56% HP) + Hazard removal boost + Switch hazard/urgent
+    charizard = Pokemon(gen=9, species="charizard")
+    charizard.set_hp("56/100")
+    charizard._terastallized_type = PokemonType.FIRE
+    flamethrower = Move("flamethrower", gen=9)
+    roost = Move("roost", gen=9)
+    defog = Move("defog", gen=9)
+    airslash = Move("airslash", gen=9)
+
+    tank = Pokemon(gen=9, species="bronzong")
+    tank.set_hp("100/100")
+    tank.ability = "levitate"
+    tank.item = "heavydutyboots"
+    tank._moves["flashcannon"] = Move("flashcannon", gen=9)
+
+    volcarona_sr_weak = Pokemon(gen=9, species="volcarona")
+    volcarona_sr_weak.set_hp("100/100")
+
+    ice_opp = Pokemon(gen=9, species="mamoswine")
+    ice_opp.set_hp("100/100")
+    ice_opp._moves["iciclecrash"] = Move("iciclecrash", gen=9)
+
+    tactical_battle = SimpleNamespace(
+        turn=4,
+        active_pokemon=charizard,
+        opponent_active_pokemon=ice_opp,
+        team={"charizard": charizard, "bronzong": tank, "volcarona": volcarona_sr_weak},
+        opponent_team={"mamoswine": ice_opp},
+        weather={},
+        fields={},
+        side_conditions={SideCondition.STEALTH_ROCK: 1, SideCondition.SPIKES: 1},
+        opponent_side_conditions={},
+    )
+    tmap = _build_label_map(
+        [
+            SingleBattleOrder(flamethrower),
+            SingleBattleOrder(flamethrower, terastallize=True),
+            SingleBattleOrder(airslash),
+            SingleBattleOrder(roost),
+            SingleBattleOrder(defog),
+            SingleBattleOrder(tank),
+            SingleBattleOrder(volcarona_sr_weak),
+        ]
+    )
+    rep = analyze_battle_tactics(
+        tactical_battle, tmap, last_action="switch:charizard", opp_just_switched=True
+    )
+    assert "[TERA: FIRE]" in rep.summary_text
+    assert "Lưu ý: Lượt trước vừa đổi Pokémon" not in rep.summary_text
+    assert "switch:" in rep.summary_text
+    scores = {s.label: s.score for s in rep.scored_actions}
+    assert scores["move:roost"] > 50.0, f"Expected smooth heal >50 at 56% HP, got {scores['move:roost']}"
+    assert scores["move:defog"] >= 58.0, f"Expected boosted defog with hazards, got {scores['move:defog']}"
+    volc_line = next(s.summary for s in rep.scored_actions if s.label == "switch:volcarona")
+    assert "bẫy -" in volc_line
+    print("[OK] test_recharge_safe_handling_and_tera_speed_hazards")
+
+
 if __name__ == "__main__":
     test_status_and_flag_ability_immunities()
     test_build_label_map_with_mega_zmove_tera()
@@ -309,4 +420,5 @@ if __name__ == "__main__":
     test_tactical_soft_masking_anti_switch_loop_and_thinking()
     test_garbage_lesson_filter_and_trace_thinking()
     test_structured_cot_thinking_does_not_call_native_think()
+    test_recharge_safe_handling_and_tera_speed_hazards()
     print("ALL TACTICAL ENGINE TESTS PASSED!")

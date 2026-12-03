@@ -314,6 +314,7 @@ def run_eval(args: argparse.Namespace) -> int:
                         replan_reason=replan_reason,
                         situation_tags=obs_info.get("situation_tags"),
                         opp_archetype=str(obs_info.get("opp_archetype") or ""),
+                        fallback_action=obs_info.get("recommended_action"),
                     )
                     game.set_tactical_context(
                         {
@@ -408,9 +409,11 @@ def run_eval(args: argparse.Namespace) -> int:
     final_pending = kb.count_pending()
 
     print("\n--- DoD / Trace Verification Checklist ---")
+    completed_ok = total >= args.battles and len(worker_errors) == 0
     sess_ok = sessions_started >= total and total > 0
     fb_ok = fb_rate < 15.0
     log_ok = log_cov == total and total > 0
+    print(f"[{'PASS' if completed_ok else 'FAIL'}] Battles completed      : {total}/{args.battles} (errors={len(worker_errors)})")
     print(f"[{'PASS' if sess_ok else 'FAIL'}] Session isolation      : {sessions_started} sessions / {total} battles")
     print(f"[{'PASS' if fb_ok else 'WARN'}] Fallback rate (<15%)   : {fb_rate:.1f}% ({total_fallbacks}/{total_turns} turns)")
     if config.game_backend.lower() == "showdown":
@@ -449,11 +452,19 @@ def run_eval(args: argparse.Namespace) -> int:
     else:
         print("  (trống)")
 
+    if worker_errors or total < args.battles:
+        print("\n--- Worker Errors / Incomplete Run ---")
+        if total < args.battles:
+            print(f"  * Số trận hoàn thành thiếu: {total}/{args.battles}")
+        for idx, werr in enumerate(worker_errors, 1):
+            print(f"  {idx}. {werr}")
+
     kb.close()
     if tracer.enabled:
         tracer.close()
         print(f"\n[Trace] Đã ghi JSONL trace tại: {args.trace}")
 
+    has_failures = bool(worker_errors) or (total < args.battles)
     if args.verify:
         report = verify_run(
             trace_path=str(args.trace),
@@ -462,9 +473,9 @@ def run_eval(args: argparse.Namespace) -> int:
             require_scouting=(config.game_backend.lower() == "showdown"),
         )
         print_verify_report(report)
-        return 0 if (report["passed"] and not worker_errors) else 1
+        return 0 if (report["passed"] and not has_failures) else 1
 
-    return 1 if worker_errors else 0
+    return 1 if has_failures else 0
 
 
 def main() -> int:

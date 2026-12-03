@@ -301,10 +301,40 @@ class SelfLearningKnowledgeBase:
             "win_rate": (wins / total) if total > 0 else 0.0,
         }
 
+    def _promote_recurring_pending_unlocked(
+        self,
+        row_id: int,
+        topic: str,
+        situation: str,
+        content: str,
+        tag: str,
+        now: float,
+    ) -> None:
+        self._conn.execute("DELETE FROM pending_lessons WHERE id = ?", (row_id,))
+        existing = self._conn.execute(
+            "SELECT id, uses FROM rules WHERE topic = ? AND content = ?",
+            (topic, content),
+        ).fetchone()
+        if existing is not None:
+            self._conn.execute(
+                "UPDATE rules SET uses = ?, updated_at = ? WHERE id = ?",
+                (int(existing[1]) + 1, now, int(existing[0])),
+            )
+            return
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO rules(
+                topic, kind, situation, outcome, content, tag, score, uses, step, updated_at
+            )
+            VALUES (?, 'lesson', ?, 'lesson', ?, ?, 1.2, 1, 0, ?)
+            """,
+            (topic, situation, content, _normalize_tag(tag), now),
+        )
+
     def record_pending_lesson(
         self, topic: str, situation: str, content: str, tag: str = "general"
     ) -> bool:
-        """Buffer a tactical lesson from a lost battle in pending_lessons (excluded from RAG)."""
+        """Buffer a tactical lesson from a lost battle in pending_lessons; promote if recurring (>=3)."""
         clean_topic = (topic or "general").strip()
         clean_sit = (situation or "").strip()
         clean_content = (content or "").strip()
@@ -315,28 +345,40 @@ class SelfLearningKnowledgeBase:
         now = time.time()
         with self._lock:
             exact = self._conn.execute(
-                "SELECT id, losses FROM pending_lessons WHERE topic = ? AND content = ?",
+                "SELECT id, losses, tag, situation FROM pending_lessons WHERE topic = ? AND content = ?",
                 (clean_topic, clean_content),
             ).fetchone()
             if exact is not None:
-                row_id, losses = exact
-                self._conn.execute(
-                    "UPDATE pending_lessons SET losses = ?, updated_at = ? WHERE id = ?",
-                    (int(losses) + 1, now, row_id),
-                )
+                row_id, losses, row_tag, row_sit = exact
+                new_losses = int(losses) + 1
+                if new_losses >= 3:
+                    self._promote_recurring_pending_unlocked(
+                        int(row_id), clean_topic, row_sit or clean_sit, clean_content, row_tag or clean_tag, now
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE pending_lessons SET losses = ?, updated_at = ? WHERE id = ?",
+                        (new_losses, now, row_id),
+                    )
                 self._conn.commit()
                 return False
 
             recent_rows = self._conn.execute(
-                "SELECT id, content, losses FROM pending_lessons WHERE topic = ? ORDER BY updated_at DESC LIMIT 60",
+                "SELECT id, content, losses, tag, situation FROM pending_lessons WHERE topic = ? ORDER BY updated_at DESC LIMIT 60",
                 (clean_topic,),
             ).fetchall()
-            for row_id, existing_content, losses in recent_rows:
-                if _is_similar(clean_content, existing_content, threshold=0.65):
-                    self._conn.execute(
-                        "UPDATE pending_lessons SET losses = ?, updated_at = ? WHERE id = ?",
-                        (int(losses) + 1, now, row_id),
-                    )
+            for row_id, existing_content, losses, row_tag, row_sit in recent_rows:
+                if _is_similar(clean_content, existing_content, threshold=0.55):
+                    new_losses = int(losses) + 1
+                    if new_losses >= 3:
+                        self._promote_recurring_pending_unlocked(
+                            int(row_id), clean_topic, row_sit or clean_sit, existing_content, row_tag or clean_tag, now
+                        )
+                    else:
+                        self._conn.execute(
+                            "UPDATE pending_lessons SET losses = ?, updated_at = ? WHERE id = ?",
+                            (new_losses, now, row_id),
+                        )
                     self._conn.commit()
                     return False
 
@@ -361,23 +403,29 @@ class SelfLearningKnowledgeBase:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def promote_if_pending(self, topic: str, content: str) -> bool:
+    def promote_if_pending(self, topic: str, content: str, tag: str = "general") -> bool:
         """Delete matching pending lesson(s) and give +0.5 bonus to the matching rules lesson."""
         clean_topic = (topic or "general").strip()
         clean_content = (content or "").strip()
+        clean_tag = _normalize_tag(tag)
         if len(clean_content) < 5:
             return False
 
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, content FROM pending_lessons WHERE topic = ?",
+                "SELECT id, content, tag FROM pending_lessons WHERE topic = ?",
                 (clean_topic,),
             ).fetchall()
-            matched_ids = [
-                int(rid)
-                for rid, existing in rows
-                if existing == clean_content or _is_similar(clean_content, existing, threshold=0.65)
-            ]
+            matched_ids: List[int] = []
+            for rid, existing, row_tag in rows:
+                if existing == clean_content or _is_similar(clean_content, existing, threshold=0.42):
+                    matched_ids.append(int(rid))
+                elif (
+                    clean_tag != "general"
+                    and _normalize_tag(row_tag) == clean_tag
+                    and _is_similar(clean_content, existing, threshold=0.30)
+                ):
+                    matched_ids.append(int(rid))
             if not matched_ids:
                 return False
 
@@ -395,7 +443,7 @@ class SelfLearningKnowledgeBase:
                     (clean_topic,),
                 ).fetchall()
                 for rid, rcontent in recent_rules:
-                    if _is_similar(clean_content, rcontent, threshold=0.65):
+                    if _is_similar(clean_content, rcontent, threshold=0.42):
                         target_rule_id = int(rid)
                         break
 

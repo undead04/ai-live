@@ -363,6 +363,7 @@ class ShowdownGame(BaseGame):
         self._last_battle_tag = ""
         self._replay_log_cursor = 0
         self._last_chosen_action = ""
+        self._opp_switched_last_turn: bool = False
         self._win_con: Tuple[str, ...] = ()
         self._sack: Tuple[str, ...] = ()
         self._has_team_plan: bool = False
@@ -545,6 +546,9 @@ class ShowdownGame(BaseGame):
             "my_sc_cnt": my_sc_cnt,
         }
         prev = self._prev_snap
+        self._opp_switched_last_turn = bool(
+            prev is not None and curr["opp_sp"] and curr["opp_sp"] != prev["opp_sp"]
+        )
         new_events: List[str] = []
         if prev is not None:
             self._opp_turns += 1
@@ -623,6 +627,7 @@ class ShowdownGame(BaseGame):
                 self._opp_snap = {}
                 self._my_fainted = set()
                 self._last_chosen_action = ""
+                self._opp_switched_last_turn = False
                 self._win_con = ()
                 self._sack = ()
                 self._has_team_plan = False
@@ -688,7 +693,10 @@ class ShowdownGame(BaseGame):
     ) -> str:
         if tactical_report is None:
             tactical_report = analyze_battle_tactics(
-                battle, label_map, last_action=self._last_chosen_action
+                battle,
+                label_map,
+                last_action=self._last_chosen_action,
+                opp_just_switched=getattr(self, "_opp_switched_last_turn", False),
             )
         opp_name = battle.opponent_username or "Đối thủ"
         lines: List[str] = [
@@ -753,7 +761,7 @@ class ShowdownGame(BaseGame):
             lines.append("ĐỊCH: Chưa có Pokémon trên sân")
 
         if me is not None and opp is not None:
-            spd_line = compare_speed(me, opp)
+            spd_line = compare_speed(me, opp, battle=battle)
             if spd_line:
                 lines.append(spd_line)
 
@@ -976,6 +984,7 @@ class ShowdownGame(BaseGame):
                     last_action=self._last_chosen_action,
                     win_con=self._win_con,
                     sack=self._sack,
+                    opp_just_switched=getattr(self, "_opp_switched_last_turn", False),
                 )
                 text = self._format_battle(
                     battle,
@@ -1002,6 +1011,7 @@ class ShowdownGame(BaseGame):
                         "situation_tags": sit_tags,
                         "opp_archetype": opp_arch,
                         "masked_actions": [m[0] for m in report.masked_actions],
+                        "recommended_action": report.recommended_action,
                     },
                 )
 
@@ -1016,10 +1026,13 @@ class ShowdownGame(BaseGame):
             if self._pending is None:
                 return self.observe()
 
-            _, label_map, fut = self._pending
+            battle, label_map, fut = self._pending
             self._pending = None
             chosen = action if action in label_map else next(iter(label_map))
-            self._last_chosen_action = chosen
+            is_forced_switch = bool(getattr(battle, "force_switch", False)) or not any(
+                k.startswith("move:") for k in label_map
+            )
+            self._last_chosen_action = "" if (chosen.startswith("switch:") and is_forced_switch) else chosen
             self._last_events.append(f"Ta chọn: {chosen}")
             self._last_events = self._last_events[-4:]
             self._state_version += 1
@@ -1094,6 +1107,7 @@ class ShowdownGame(BaseGame):
             self._my_fainted = set()
             self._prev_snap = None
             self._last_chosen_action = ""
+            self._opp_switched_last_turn = False
             self._win_con = ()
             self._sack = ()
             self._has_team_plan = False

@@ -10,7 +10,7 @@ import tempfile
 # Ensure repo root is importable when running `python tests/test_core.py`
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.agent import DEFAULT_SYSTEM_PROMPT, GameAgent
+from src.agent import DEFAULT_SYSTEM_PROMPT, GameAgent, _is_type_chart_claim, _match_legal_action
 from src.config import StreamConfig
 from src.game import DummyBattleGame
 from src.knowledge import SelfLearningKnowledgeBase
@@ -245,6 +245,10 @@ def test_stream_naming_and_layout_polish() -> None:
     assert "pendingSince" in stage_html
     assert "battle-result-overlay" in stage_html
     assert "result-bar-fill" in stage_html
+    assert "display: none !important;" in stage_html
+    assert "flex: 1 1 100%;" in stage_html
+    assert "width: 100%;" in stage_html
+    assert "window.innerWidth * 0.71" not in stage_html
     assert "justify-content: flex-end" in styles_css
     print("[OK] test_stream_naming_and_layout_polish")
 
@@ -462,6 +466,79 @@ def test_showdown_stale_battle_guards() -> None:
     print("[OK] test_showdown_stale_battle_guards")
 
 
+def test_agent_parser_reflection_kb_and_forced_switch() -> None:
+    from types import SimpleNamespace
+    from poke_env.battle.pokemon import Pokemon
+    from poke_env.player.battle_order import SingleBattleOrder
+    from src.showdown_game import ShowdownGame
+
+    # Parser missing prefix / case / spaces
+    legal = ["move:airslash", "move:thunderbolt+tera", "switch:Corviknight"]
+    assert _match_legal_action("airslash", legal) == "move:airslash"
+    assert _match_legal_action("Air Slash", legal) == "move:airslash"
+    assert _match_legal_action("Thunderbolt+Tera", legal) == "move:thunderbolt+tera"
+    assert _match_legal_action("corviknight", legal) == "switch:Corviknight"
+    assert _match_legal_action("move:nonexistent", legal) is None
+
+    # Type-chart vs real mechanism lesson filter
+    assert _is_type_chart_claim("Ground type là vũ khí hủy diệt với Water type!") is True
+    assert _is_type_chart_claim("Trước Water có Water Absorb không nên spam đòn Water.") is False
+    assert _is_type_chart_claim("Đội có Heavy-Duty Boots miễn sát thương Stealth Rock khi vào sân.") is False
+
+    # Win vs Loss separated reflection prompts
+    seen_prompts = []
+
+    class _ReflectSpyLLM(BaseLLMClient):
+        model_id = "reflect-spy"
+
+        def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+            seen_prompts.append(messages[0]["content"])
+            return LLMResult(text='{"lessons": []}', model=self.model_id)
+
+    ag = GameAgent(llm=_ReflectSpyLLM())
+    ag._reflect_on_battle_tagged("Thắng sau 10 lượt", won=True, battle_log="T1: Đánh tốt")
+    ag._reflect_on_battle_tagged("Thua sau 12 lượt", won=False, battle_log="T1: Bỏ bẫy")
+    assert "TUYỆT ĐỐI KHÔNG bịa chuyện đội hình sụp đổ" in seen_prompts[0]
+    assert "sai lầm chí mạng CÓ THẬT" in seen_prompts[1]
+
+    # Recurring pending lesson promotion at losses >= 3
+    with tempfile.TemporaryDirectory() as tmpdir:
+        kb = SelfLearningKnowledgeBase(os.path.join(tmpdir, "rec_pending.db"))
+        try:
+            msg = "Luôn phá Stealth Rock bằng Rapid Spin trước khi tung chủ lực vào."
+            kb.record_pending_lesson("battle", "s1", msg, tag="hazard")
+            assert kb.count_pending("battle") == 1 and kb.count() == 0
+            kb.record_pending_lesson("battle", "s2", msg, tag="hazard")
+            assert kb.count_pending("battle") == 1 and kb.count() == 0
+            kb.record_pending_lesson("battle", "s3", msg, tag="hazard")
+            assert kb.count_pending("battle") == 0 and kb.count() == 1
+        finally:
+            kb.close()
+
+    # Forced switch in ShowdownGame.step() must clear voluntary switch tracking
+    import threading
+    sg = object.__new__(ShowdownGame)
+    sg._cond = threading.Condition(threading.RLock())
+    sg._stopped = True
+    sg._finished_result = None
+    sg._last_events = []
+    sg._state_version = 0
+    sg._last_chosen_action = "switch:charizard"
+    mon_c = Pokemon(gen=9, species="corviknight")
+    fut = SimpleNamespace(done=lambda: True)
+    battle_fs = SimpleNamespace(force_switch=True)
+    sg._pending = (battle_fs, {"switch:corviknight": SingleBattleOrder(mon_c)}, fut)
+    import src.showdown_game as sg_mod
+    orig_call = sg_mod.POKE_LOOP.call_soon_threadsafe
+    sg_mod.POKE_LOOP.call_soon_threadsafe = lambda *a, **k: None
+    try:
+        sg.step("switch:corviknight")
+    finally:
+        sg_mod.POKE_LOOP.call_soon_threadsafe = orig_call
+    assert sg._last_chosen_action == ""
+    print("[OK] test_agent_parser_reflection_kb_and_forced_switch")
+
+
 if __name__ == "__main__":
     test_knowledge_base()
     test_parse_json_loose()
@@ -474,4 +551,5 @@ if __name__ == "__main__":
     test_noop_move_masking_and_failure_logs()
     test_viewer_sync_and_stage_html()
     test_showdown_stale_battle_guards()
+    test_agent_parser_reflection_kb_and_forced_switch()
     print("ALL CORE TESTS PASSED!")

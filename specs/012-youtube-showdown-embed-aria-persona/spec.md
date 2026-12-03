@@ -53,3 +53,18 @@ Khi máy mất mạng không tải được script/sprite từ `play.pokemonshow
 - Giữ nguyên nguyên tắc I của Constitution: `src/game.py` (`BaseGame`) và `src/preview.py` không import `poke_env`.
 - `get_battle_protocol()` phải non-blocking (chỉ đọc snapshot dưới lock, không chờ I/O mạng).
 - Giữ nguyên chữ ký `LivePreviewServer(width, height, port=8080)` và toàn bộ bài test hiện có trong `tests/`.
+
+---
+
+## Post-Implementation Sync Updates (2026-12-03)
+
+- **7 biểu cảm VTuber Aria & Anti-Repetition Persona (`src/persona.py`, `src/preview.py`, `src/preview_ui/`)**:
+  - Mở rộng từ 4 lên **7 mood** (`idle`, `thinking`, `hype`, `panic`, `smug`, `salty`, `ko`) kèm fallback sprite an toàn (`smug->hype`, `salty->panic`, `ko->panic`).
+  - Tinh chỉnh `ARIA_PERSONA` theo phong cách YouTuber tự nhiên hơn (tự xưng `"tui"`/`"bổn AI"`, gọi khán giả `"cả nhà"`/`"mấy ông"`/`"mấy bạn"`/`"chat"`), chống lặp văn mẫu, đặt `"action"` lên đầu JSON schema và gỡ bỏ khóa cứng cấm switch 2 lượt liền trong playbook.
+- **Khung sân đấu Showdown Full-Width (ẩn `.battle-log`)**:
+  - Trong `src/preview_ui/showdown_stage.html`: giữ `<div class="battle-log"></div>` ẩn bằng `display: none !important;` trong DOM để `window.Battle` không lỗi, đồng thời cho `#arena-pane` chiếm `100%` chiều rộng và scale theo `window.innerWidth` để sân đấu hiển thị to rõ trên OBS/YouTube.
+- **Đồng bộ 2 chiều Preview ↔ Backend & Nhịp phụ đề**:
+  - `showdown_stage.html` gửi `viewer_battle_id`, `viewer_ended`, `viewer_busy` qua `/api/battle-protocol`; bỏ cutoff sớm `1600ms`/`4500ms` ở overlay kết trận và làm dịu `syncAnimationSpeed()` (`backlog > 6 -> 140ms`, `backlog > 12 -> 60ms`).
+  - `src/main.py` đồng bộ nhịp chuyển lượt theo `viewer_busy` (`viewer_turn_sync_timeout_sec`) + thời gian đọc phụ đề (`min_subtitle_read_sec`) và chờ `viewer_ended && !viewer_busy` trước khi đếm ngược `post_battle_delay_sec`; `app.js` thêm hàng đợi `pendingThought` (`MIN_SUBTITLE_DWELL_MS = 1400`).
+- **Tên nhân vật Showdown (`AriaBot`) & Dọn phòng cũ**:
+  - `ShowdownGame` dùng tên mặc định `AriaBot` (đối thủ `RivalBotXX`) và dọn sạch các phòng cũ tồn đọng lúc startup/close.

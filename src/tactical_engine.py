@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from poke_env.battle.abstract_battle import AbstractBattle
 from poke_env.battle.effect import Effect
+from poke_env.battle.field import Field
 from poke_env.battle.move import Move
 from poke_env.battle.move_category import MoveCategory
 from poke_env.battle.pokemon import Pokemon
@@ -26,6 +27,8 @@ from src.pokedex_knowledge import (
     defensive_risk,
     effective_move_multiplier,
     known_item,
+    safe_move_flags,
+    safe_move_priority,
 )
 
 _TYPE_BOOST_ITEMS: Dict[str, str] = {
@@ -123,6 +126,7 @@ class TacticalReport:
     should_think: bool
     think_reason: str
     scored_actions: List[ScoredAction] = field(default_factory=list)
+    recommended_action: str = ""
 
 
 def resolve_z_move_power(move: Move) -> int:
@@ -214,18 +218,41 @@ def _estimate_stat(
     return float(core + (level + 10 if stat_name == "hp" else 5))
 
 
+def _has_trick_room(battle: Optional[AbstractBattle]) -> bool:
+    if battle is None:
+        return False
+    return Field.TRICK_ROOM in (getattr(battle, "fields", None) or {})
+
+
 def _effective_speed(
     mon: Pokemon,
     *,
     is_own: bool,
     base_override: Optional[Dict[str, Any]] = None,
+    battle: Optional[AbstractBattle] = None,
+    own_side: Optional[bool] = None,
 ) -> float:
     spd = _estimate_stat(mon, "spe", is_own=is_own, base_override=base_override)
     spd *= _stage_mult(int((getattr(mon, "boosts", None) or {}).get("spe") or 0))
     if getattr(mon, "status", None) == Status.PAR:
         spd *= 0.5
     spd *= ITEM_SPEED_MULT.get(known_item(mon), 1.0)
+    if battle is not None:
+        side_flag = is_own if own_side is None else own_side
+        scs = (
+            (getattr(battle, "side_conditions", None) or {})
+            if side_flag
+            else (getattr(battle, "opponent_side_conditions", None) or {})
+        )
+        if SideCondition.TAILWIND in scs:
+            spd *= 2.0
     return spd
+
+
+def _is_faster(me_spe: float, opp_spe: float, *, trick_room: bool = False) -> bool:
+    if trick_room:
+        return me_spe < opp_spe * 0.95
+    return me_spe > opp_spe * 1.05
 
 
 def _hp_pct(mon: Pokemon) -> float:
@@ -277,6 +304,8 @@ def estimate_damage_pct(
     """Estimate % HP damage range and KO tier for a move (supporting Mega, Z-Move, Tera)."""
     if defender is None:
         return DamageEstimate(0.0, 0.0, 1.0, "KHÔNG RÕ", False, "")
+    if _norm_id(getattr(move, "id", "")) == "recharge":
+        return DamageEstimate(0.0, 0.0, 1.0, "NẠP LẠI", False, "Đang nạp lại (Recharge)")
 
     mega_prof = resolve_mega_profile(attacker) if mega else None
     base_override = mega_prof["base_stats"] if mega_prof else None
@@ -314,7 +343,7 @@ def estimate_damage_pct(
     if bp <= 0:
         bp = 60  # Dynamic-BP moves (e.g. Low Kick, Gyro Ball, Electro Ball) conservative baseline
 
-    flags = set(getattr(move, "flags", None) or ())
+    flags = safe_move_flags(move)
     mtype_name = move.type.name.upper() if move.type else ""
 
     # Ability base-power modifiers (Z-Moves ignore Technician)
@@ -442,23 +471,49 @@ def estimate_opponent_threat(
         if est.max_pct > worst_max:
             worst_min, worst_max = est.min_pct, est.max_pct
 
-    # If opponent hasn't revealed >=2 damaging moves, check representative 85-BP STAB threat
+    # If opponent hasn't revealed >=2 damaging moves, check representative 85-BP STAB + common randbats coverage
     if len(revealed_damaging) < 2:
         bs = getattr(attacker, "base_stats", None) or {}
         use_phys = int(bs.get("atk") or 80) >= int(bs.get("spa") or 80)
-        cat = MoveCategory.PHYSICAL if use_phys else MoveCategory.SPECIAL
+        atk_ab = _norm_id(getattr(attacker, "ability", None))
         def_ab = _norm_id(getattr(defender, "ability", None))
+        atk_item = known_item(attacker)
         def_item = known_item(defender)
         is_grounded = def_item in ("ironball",)
-        ignores = _norm_id(getattr(attacker, "ability", None)) in MOLD_BREAKER_ABILITIES
+        ignores = atk_ab in MOLD_BREAKER_ABILITIES
         level = int(getattr(attacker, "level", None) or 80)
-        atk_stat = _estimate_stat(
-            attacker, "atk" if use_phys else "spa", is_own=not defender_is_own
-        )
-        def_stat = _estimate_stat(
-            defender, "def" if use_phys else "spd", is_own=defender_is_own
-        )
+        atk_key = "atk" if use_phys else "spa"
+        def_key = "def" if use_phys else "spd"
+        atk_stat = _estimate_stat(attacker, atk_key, is_own=not defender_is_own)
+        def_stat = _estimate_stat(defender, def_key, is_own=defender_is_own)
         def_hp = max(1.0, _estimate_stat(defender, "hp", is_own=defender_is_own))
+
+        atk_boosts = getattr(attacker, "boosts", None) or {}
+        def_boosts = getattr(defender, "boosts", None) or {}
+        if def_ab != "unaware":
+            atk_stat *= _stage_mult(int(atk_boosts.get(atk_key) or 0))
+        if atk_ab != "unaware":
+            def_stat *= _stage_mult(int(def_boosts.get(def_key) or 0))
+
+        if use_phys:
+            if atk_ab in ("hugepower", "purepower"):
+                atk_stat *= 2.0
+            if atk_item == "choiceband":
+                atk_stat *= 1.5
+            if getattr(attacker, "status", None) == Status.BRN and atk_ab != "guts":
+                atk_stat *= 0.5
+            if atk_ab == "guts" and getattr(attacker, "status", None) is not None:
+                atk_stat *= 1.5
+        else:
+            if atk_item == "choicespecs":
+                atk_stat *= 1.5
+
+        if def_key == "spd" and def_item == "assaultvest":
+            def_stat *= 1.5
+        if def_item == "eviolite":
+            def_stat *= 1.5
+
+        weathers = set(getattr(battle, "weather", None) or ()) if battle is not None else set()
 
         for pt in getattr(attacker, "types", None) or []:
             if pt is None:
@@ -479,11 +534,47 @@ def estimate_opponent_threat(
                 continue
             dmg = ((((2.0 * level / 5.0 + 2.0) * 85.0 * (atk_stat / max(1.0, def_stat))) / 50.0) + 2.0)
             dmg *= 1.5 * m
-            _ = cat
+            if weathers & _SUN_WEATHERS:
+                if tname == "FIRE":
+                    dmg *= 1.5
+                elif tname == "WATER":
+                    dmg *= 0.5
+            elif weathers & _RAIN_WEATHERS:
+                if tname == "WATER":
+                    dmg *= 1.5
+                elif tname == "FIRE":
+                    dmg *= 0.5
+            if atk_item == "lifeorb":
+                dmg *= 1.3
             mx = 100.0 * dmg / def_hp
             mn = mx * 0.85
             if mx > worst_max:
                 worst_min, worst_max = mn, mx
+
+        revealed_ids = {_norm_id(k) for k in (getattr(attacker, "moves", None) or {}).keys()}
+        rb = randbats_info(getattr(attacker, "species", ""))
+        if rb and rb.get("moves"):
+            checked_cov = 0
+            for cov_id in rb["moves"]:
+                nid = _norm_id(cov_id)
+                if not nid or nid in revealed_ids:
+                    continue
+                checked_cov += 1
+                if checked_cov > 8:
+                    break
+                try:
+                    cov_mv = Move(nid, gen=9)
+                    if cov_mv.category == MoveCategory.STATUS or int(getattr(cov_mv, "base_power", 0) or 0) <= 0:
+                        continue
+                    cov_est = estimate_damage_pct(
+                        cov_mv, attacker, defender, battle=battle, attacker_is_own=not defender_is_own
+                    )
+                    cov_mx = cov_est.max_pct * 0.90
+                    cov_mn = cov_est.min_pct * 0.90
+                    if cov_mx > worst_max:
+                        worst_min, worst_max = cov_mn, cov_mx
+                except Exception:
+                    continue
 
     def_hp_pct = _hp_pct(defender)
     if worst_min >= def_hp_pct:
@@ -522,6 +613,10 @@ def check_field_noop(
     if opp is None:
         opp = getattr(battle, "opponent_active_pokemon", None)
 
+    mv_id = _norm_id(getattr(move, "id", ""))
+    if mv_id == "recharge":
+        return (False, "")
+
     sc = getattr(move, "side_condition", None)
     if sc is not None:
         opp_scs = getattr(battle, "opponent_side_conditions", None) or {}
@@ -534,7 +629,6 @@ def check_field_noop(
         if sc in _SCREEN_SCS and sc in own_scs:
             return (True, f"VÔ HIỆU ({sc.name} đã bật)")
 
-    mv_id = _norm_id(getattr(move, "id", ""))
     if move.category == MoveCategory.STATUS and (
         mv_id in _HEAL_MOVES or float(getattr(move, "heal", 0) or 0) > 0
     ):
@@ -595,6 +689,62 @@ def check_field_noop(
     return (False, "")
 
 
+def _estimate_switch_hazard_pct(
+    mon: Pokemon, battle: Optional[AbstractBattle]
+) -> Tuple[float, float, str, bool]:
+    """Estimate entry hazard HP loss (%), status penalty, note, and Sticky Web drop on switch-in."""
+    if battle is None:
+        return (0.0, 0.0, "", False)
+
+    own_scs = getattr(battle, "side_conditions", None) or {}
+    if not own_scs:
+        return (0.0, 0.0, "", False)
+
+    mon_item = known_item(mon)
+    mon_ab = _norm_id(getattr(mon, "ability", None))
+    if mon_item == "heavydutyboots" or mon_ab == "magicguard":
+        return (0.0, 0.0, "", False)
+
+    mon_types = {t.name.upper() for t in (getattr(mon, "types", None) or ()) if t is not None}
+    is_grounded = mon_item == "ironball" or (
+        "FLYING" not in mon_types and mon_ab != "levitate" and mon_item != "airballoon"
+    )
+
+    direct_pct = 0.0
+    if SideCondition.STEALTH_ROCK in own_scs:
+        try:
+            rock_mult = float(mon.damage_multiplier(PokemonType.ROCK))
+        except Exception:
+            rock_mult = 1.0
+        direct_pct += 12.5 * rock_mult
+
+    spikes_layers = int(own_scs.get(SideCondition.SPIKES, 0) or 0)
+    if is_grounded and spikes_layers > 0:
+        direct_pct += {1: 12.5, 2: 16.67}.get(spikes_layers, 25.0)
+
+    status_pen = 0.0
+    tsp_layers = int(own_scs.get(SideCondition.TOXIC_SPIKES, 0) or 0)
+    if (
+        is_grounded
+        and tsp_layers > 0
+        and getattr(mon, "status", None) is None
+        and "POISON" not in mon_types
+        and "STEEL" not in mon_types
+    ):
+        status_pen = 16.0 if tsp_layers >= 2 else 10.0
+
+    loses_speed_web = bool(is_grounded and SideCondition.STICKY_WEB in own_scs)
+
+    bits: List[str] = []
+    if direct_pct >= 1.0:
+        bits.append(f"bẫy -{direct_pct:.0f}%")
+    if status_pen > 0:
+        bits.append("+độc")
+    if loses_speed_web:
+        bits.append("+Web")
+    return (direct_pct, status_pen, ", ".join(bits), loses_speed_web)
+
+
 def _tera_flip_bonus(me: Pokemon, opp: Optional[Pokemon], move: Move) -> bool:
     """Check if Terastallizing flips a >=2x weakness from opponent types into a resist (<=0.5x)."""
     tera_type = getattr(me, "tera_type", None)
@@ -653,7 +803,7 @@ def _compute_b2_lookahead(
         terastallize=bool(getattr(top_order, "terastallize", False)),
         attacker_is_own=True,
     )
-    has_prio = int(getattr(top_mv, "priority", 0) or 0) > 0
+    has_prio = safe_move_priority(top_mv) > 0
     faster = we_outspeed or has_prio
 
     if top_est.min_pct < opp_hp <= top_est.min_pct * 2.0:
@@ -715,6 +865,12 @@ def _compute_b2_lookahead(
     return (notes[:2], b2_alert)
 
 
+_CHOICE_ITEMS = {"choiceband", "choicespecs", "choicescarf"}
+_OFFENSE_ITEMS = _CHOICE_ITEMS | {"lifeorb", "boosterenergy"}
+_REMOVAL_MOVES = {"defog", "rapidspin", "courtchange", "mortalspin", "tidyup"}
+_HAZARD_MOVES = {"stealthrock", "spikes", "toxicspikes", "stickyweb"}
+
+
 def analyze_battle_tactics(
     battle: AbstractBattle,
     label_map: Dict[str, Any],
@@ -722,6 +878,7 @@ def analyze_battle_tactics(
     last_action: str = "",
     win_con: Tuple[str, ...] = (),
     sack: Tuple[str, ...] = (),
+    opp_just_switched: bool = False,
 ) -> TacticalReport:
     """Compute Layer 1 tactical scores, B2 2-ply lookahead, win-con protection, and soft mask."""
     me = getattr(battle, "active_pokemon", None)
@@ -737,13 +894,14 @@ def analyze_battle_tactics(
         if me is not None and opp is not None
         else (0.0, 0.0, "Chưa rõ")
     )
-    me_spe = _effective_speed(me, is_own=True) if me is not None else 0.0
-    opp_spe = _effective_speed(opp, is_own=False) if opp is not None else 0.0
-    we_outspeed = me_spe > opp_spe * 1.05
+    trick_room = _has_trick_room(battle)
+    me_spe = _effective_speed(me, is_own=True, battle=battle, own_side=True) if me is not None else 0.0
+    opp_spe = _effective_speed(opp, is_own=False, battle=battle, own_side=False) if opp is not None else 0.0
+    we_outspeed = _is_faster(me_spe, opp_spe, trick_room=trick_room)
 
     mega_prof = resolve_mega_profile(me) if me is not None else None
     mega_spe = (
-        _effective_speed(me, is_own=True, base_override=mega_prof["base_stats"])
+        _effective_speed(me, is_own=True, base_override=mega_prof["base_stats"], battle=battle, own_side=True)
         if (me is not None and mega_prof is not None)
         else me_spe
     )
@@ -751,6 +909,12 @@ def analyze_battle_tactics(
     opp_alive = sum(1 for m in (getattr(battle, "opponent_team", None) or {}).values() if not m.fainted)
     opp_alive = max(opp_alive, 1 if opp is not None else 0)
     me_alive = sum(1 for m in (getattr(battle, "team", None) or {}).values() if not m.fainted)
+
+    own_scs = getattr(battle, "side_conditions", None) or {}
+    own_hazards = sum(int(own_scs.get(sc, 0) or 0) for sc in _HAZARD_BY_SC)
+
+    tera_type_obj = getattr(me, "tera_type", None) if me is not None else None
+    tera_type_name = tera_type_obj.name.upper() if tera_type_obj is not None else "?"
 
     # First pass: compute base move estimates so gimmicks can compare against base move
     base_estimates: Dict[str, DamageEstimate] = {}
@@ -772,10 +936,24 @@ def analyze_battle_tactics(
     for label, order in label_map.items():
         if isinstance(order.order, Move):
             mv = order.order
+            mv_id = _norm_id(getattr(mv, "id", ""))
             is_mega = bool(getattr(order, "mega", False))
             is_z = bool(getattr(order, "z_move", False))
             is_tera = bool(getattr(order, "terastallize", False))
             gimmick = "mega" if is_mega else ("zmove" if is_z else ("tera" if is_tera else ""))
+
+            if mv_id == "recharge":
+                has_non_noop_move = True
+                scored.append(
+                    ScoredAction(
+                        label=label,
+                        score=0.0,
+                        summary=f"{label} -> Bắt buộc nạp lại lượt này",
+                        is_noop=False,
+                        gimmick=gimmick,
+                    )
+                )
+                continue
 
             noop_field, noop_reason = check_field_noop(mv, battle, me, opp=opp)
             est = (
@@ -809,29 +987,52 @@ def analyze_battle_tactics(
                 continue
 
             has_non_noop_move = True
-            faster = (mega_spe > opp_spe * 1.05) if is_mega else we_outspeed
-            has_prio = int(getattr(mv, "priority", 0) or 0) > 0
+            faster = _is_faster(mega_spe, opp_spe, trick_room=trick_room) if is_mega else we_outspeed
+            has_prio = safe_move_priority(mv) > 0
+            tera_tag = f"[TERA: {tera_type_name}] " if is_tera else (f"[{gimmick.upper()}] " if gimmick else "")
 
             if mv.category == MoveCategory.STATUS:
                 score = 22.0
                 detail = "Trạng thái"
-                if mv.id in _SETUP_MOVES:
-                    if me_hp >= 65.0 and in_max < 45.0:
-                        score = 58.0
-                        detail = "Setup có lợi (HP cao, ít nguy hiểm)"
+                if mv_id in _SETUP_MOVES:
+                    if in_max >= me_hp:
+                        score = 8.0
+                        detail = "Setup rủi ro (đe doạ OHKO)"
+                    elif me_hp >= 60.0 and in_max < 45.0:
+                        score = 62.0
+                        detail = "Setup thuận lợi (HP cao, ít áp lực)"
+                    elif me_hp >= 50.0 and in_max < me_hp * 0.65:
+                        score = 46.0
+                        detail = "Setup khả thi (đủ HP trụ đòn)"
+                    elif in_max < me_hp * 0.80:
+                        score = 26.0
+                        detail = "Setup cân nhắc (áp lực vừa)"
                     else:
                         score = 12.0
                         detail = "Setup rủi ro (đe doạ cao)"
+                elif mv_id in _REMOVAL_MOVES and own_hazards > 0 and me_alive >= 2:
+                    score = 54.0 + min(14.0, own_hazards * 4.0)
+                    detail = f"Phá bẫy sân ta ({own_hazards} lớp)"
                 elif getattr(mv, "side_condition", None) in _HAZARD_BY_SC:
                     score = 52.0 if opp_alive >= 3 else 20.0
                     detail = f"Đặt bẫy (địch còn {opp_alive})"
-                elif mv.id in _HEAL_MOVES or float(getattr(mv, "heal", 0) or 0) > 0:
-                    if me_hp <= 55.0 and (faster or in_max < me_hp):
-                        score = 62.0
-                        detail = f"Hồi máu kịp ({me_hp:.0f}% HP)"
+                elif mv_id in _HEAL_MOVES or float(getattr(mv, "heal", 0) or 0) > 0:
+                    if faster or in_max < me_hp:
+                        if me_hp <= 50.0:
+                            score = 68.0
+                            detail = f"Hồi máu gấp ({me_hp:.0f}% HP)"
+                        elif me_hp <= 70.0:
+                            score = 64.0 - (me_hp - 50.0) * 1.0
+                            detail = f"Hồi máu giữ nhịp ({me_hp:.0f}% HP)"
+                        elif me_hp <= 85.0:
+                            score = 28.0
+                            detail = f"Hồi nhẹ ({me_hp:.0f}% HP)"
+                        else:
+                            score = 16.0
+                            detail = "HP vẫn cao"
                     else:
-                        score = 18.0
-                        detail = "Hồi máu chưa gấp"
+                        score = 10.0
+                        detail = "Địch có thể hạ trước khi hồi"
                 elif getattr(mv, "is_protect_move", False):
                     if last_action == label:
                         score = 5.0
@@ -839,7 +1040,7 @@ def analyze_battle_tactics(
                     else:
                         score = 34.0
                         detail = "Chặn đòn / đọc bài"
-                elif getattr(mv, "status", None) is not None or mv.id == "leechseed":
+                elif getattr(mv, "status", None) is not None or mv_id == "leechseed":
                     score = 48.0 if opp_hp >= 50.0 else 20.0
                     detail = "Gây bất lợi cho địch"
 
@@ -847,7 +1048,7 @@ def analyze_battle_tactics(
                     ScoredAction(
                         label=label,
                         score=score,
-                        summary=f"{label} -> {detail}",
+                        summary=f"{label} -> {tera_tag}{detail}",
                         is_noop=False,
                         gimmick=gimmick,
                     )
@@ -862,6 +1063,11 @@ def analyze_battle_tactics(
                     score += 36.0 + (10.0 if (faster or has_prio) else 0.0)
                 elif est.min_pct * 2.0 >= opp_hp:
                     score += 18.0
+
+                removal_note = ""
+                if mv_id in _REMOVAL_MOVES and own_hazards > 0 and me_alive >= 2:
+                    score += 24.0 + min(12.0, own_hazards * 4.0)
+                    removal_note = f", phá {own_hazards} lớp bẫy"
 
                 recoil = float(getattr(mv, "recoil", 0) or 0)
                 if recoil > 0 and est.max_pct < opp_hp:
@@ -887,15 +1093,14 @@ def analyze_battle_tactics(
                     else:
                         score -= 4.0
 
-                tag_prefix = f"[{gimmick.upper()}] " if gimmick else ""
                 spd_tag = "đi trước" if (faster or has_prio) else "đi sau"
                 scored.append(
                     ScoredAction(
                         label=label,
                         score=score,
                         summary=(
-                            f"{label} -> {tag_prefix}{est.min_pct:.0f}-{est.max_pct:.0f}% HP "
-                            f"({est.ko_tag}, {spd_tag})"
+                            f"{label} -> {tera_tag}{est.min_pct:.0f}-{est.max_pct:.0f}% HP "
+                            f"({est.ko_tag}, {spd_tag}{removal_note})"
                         ),
                         is_noop=False,
                         gimmick=gimmick,
@@ -920,21 +1125,42 @@ def analyze_battle_tactics(
 
             mon_hp = _hp_pct(mon)
             mon_id = _norm_id(getattr(mon, "species", ""))
-            safety = max(-60.0, 65.0 - sw_max) if sw_max < mon_hp else -40.0
+            haz_pct, haz_status_pen, haz_note, web_drop = _estimate_switch_hazard_pct(mon, battle)
+            mon_spe = _effective_speed(mon, is_own=True, battle=battle, own_side=True) * (
+                _stage_mult(-1) if web_drop else 1.0
+            )
+            mon_outspeeds = _is_faster(mon_spe, opp_spe, trick_room=trick_room)
+            exposure = haz_pct + sw_max * (1.0 if mon_outspeeds else 1.45) + haz_status_pen
+            safety = max(-65.0, 65.0 - exposure) if (haz_pct + sw_max) < mon_hp else -45.0
             urgency = 25.0 if (in_max >= me_hp and me_hp > 30.0) else 0.0
             sw_score = safety + min(best_counter, 100.0) * 0.55 + urgency
             wincon_tag = ""
-            if mon_id in win_con_set and sw_max >= 35.0 and best_counter < 85.0:
+            if mon_id in win_con_set and (haz_pct + sw_max) >= 35.0 and best_counter < 85.0:
                 sw_score -= 30.0
                 wincon_tag = " [GIỮ WIN-CON]"
+
+            me_in_grave_danger = (
+                (in_max >= me_hp * 0.85)
+                or (not we_outspeed and in_min * 2.0 >= me_hp)
+                or (in_max >= 55.0 and not we_outspeed)
+            )
+            is_urgent = (
+                ((me_in_grave_danger or opp_just_switched) and sw_max <= 35.0 and (haz_pct + sw_max) < mon_hp)
+                or (in_max >= me_hp * 0.90 and (haz_pct + sw_max) <= 45.0 and best_counter >= 45.0)
+            )
+            haz_suffix = f", {haz_note}" if haz_note else ""
+            sw_spd_tag = "nhanh hơn" if mon_outspeeds else "chậm hơn"
 
             scored.append(
                 ScoredAction(
                     label=label,
                     score=sw_score,
-                    summary=f"{label} -> chịu ~{sw_min:.0f}-{sw_max:.0f}%, phản công ~{best_counter:.0f}%{wincon_tag}",
+                    summary=(
+                        f"{label} -> chịu ~{sw_min:.0f}-{sw_max:.0f}%{haz_suffix}, "
+                        f"phản công ~{best_counter:.0f}% ({sw_spd_tag}){wincon_tag}"
+                    ),
                     is_noop=False,
-                    gimmick="switch_urgent" if (in_max >= me_hp * 0.95 and sw_max <= 30.0 and best_counter >= 45.0) else "",
+                    gimmick="switch_urgent" if is_urgent else "",
                 )
             )
 
@@ -943,10 +1169,11 @@ def analyze_battle_tactics(
             if item.label.startswith("move:") and not item.is_noop:
                 item.score += 8.0
 
+    has_urgent_switch = any(item.gimmick == "switch_urgent" for item in scored)
     if last_action.startswith("switch:") and has_non_noop_move:
         for item in scored:
             if item.label.startswith("switch:") and item.gimmick != "switch_urgent":
-                item.score -= 50.0
+                item.score -= 32.0
     for item in scored:
         if item.gimmick == "switch_urgent":
             item.gimmick = ""
@@ -1012,19 +1239,59 @@ def analyze_battle_tactics(
     lines: List[str] = ["PHÂN TÍCH CHIẾN THUẬT (TẦNG 1):"]
     lines.append(f"- Đe doạ từ địch lên {me.species if me else 'ta'}: {threat_label}")
     if ranked:
+        top_display = list(ranked[:4])
+        picked_labels = {x.label for x in top_display}
+        best_sw = next(
+            (s for s in ranked if s.label.startswith("switch:") and s.score > 0.0 and s.label not in picked_labels),
+            None,
+        )
+        if best_sw is not None and len(top_display) < 6:
+            top_display.append(best_sw)
+            picked_labels.add(best_sw.label)
+        best_util = next(
+            (
+                s
+                for s in ranked
+                if s.label in label_map
+                and isinstance(label_map[s.label].order, Move)
+                and (
+                    label_map[s.label].order.category == MoveCategory.STATUS
+                    or _norm_id(label_map[s.label].order.id) in _REMOVAL_MOVES
+                )
+                and s.score >= 30.0
+                and s.label not in picked_labels
+            ),
+            None,
+        )
+        if best_util is not None and len(top_display) < 6:
+            top_display.append(best_util)
+            picked_labels.add(best_util.label)
+        best_mv = next(
+            (s for s in ranked if s.label.startswith("move:") and s.score > 0.0 and s.label not in picked_labels),
+            None,
+        )
+        if best_mv is not None and len(top_display) < 6:
+            top_display.append(best_mv)
+            picked_labels.add(best_mv.label)
+
         lines.append("- TOP GỢI Ý:")
-        for idx, item in enumerate(ranked[:4], 1):
+        for idx, item in enumerate(top_display[:6], 1):
             lines.append(f"  {idx}. {item.summary}")
     if b2_notes:
         lines.append("- DỰ BÁO 2 LƯỢT (B2):")
         for bn in b2_notes:
             lines.append(f"  * {bn}")
-    if last_action.startswith("switch:") and has_non_noop_move:
+    if last_action.startswith("switch:") and has_non_noop_move and not has_urgent_switch:
         lines.append("- Lưu ý: Lượt trước vừa đổi Pokémon — hạn chế đổi tiếp để tránh mất nhịp!")
     if masked_actions:
         masked_preview = ", ".join(f"{lbl} ({rsn})" for lbl, rsn in masked_actions[:4])
         lines.append(f"- Đã ẩn chiêu vô hiệu: {masked_preview}")
 
+    recommended_action = (
+        ranked[0].label
+        if ranked
+        else (filtered_legal[0] if filtered_legal else "")
+    )
     return TacticalReport(
         summary_text="\n".join(lines),
         filtered_legal_actions=filtered_legal,
@@ -1032,13 +1299,8 @@ def analyze_battle_tactics(
         should_think=should_think,
         think_reason=think_reason,
         scored_actions=ranked,
+        recommended_action=recommended_action,
     )
-
-
-_CHOICE_ITEMS = {"choiceband", "choicespecs", "choicescarf"}
-_OFFENSE_ITEMS = _CHOICE_ITEMS | {"lifeorb", "boosterenergy"}
-_REMOVAL_MOVES = {"defog", "rapidspin", "courtchange", "mortalspin", "tidyup"}
-_HAZARD_MOVES = {"stealthrock", "spikes", "toxicspikes", "stickyweb"}
 
 
 def classify_own_team_roles(battle: AbstractBattle) -> str:

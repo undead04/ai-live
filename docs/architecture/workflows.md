@@ -18,16 +18,16 @@ sequenceDiagram
     participant UI as StreamRenderer 30fps<br/>(Preview :8080 / YouTube)
 
     SD->>SG: Gửi trạng thái trận & valid_orders
-    Note over SG: Tầng 1 (Python, <5ms):<br/>1. Lọc chiêu 0% / no-op (Soft Masking)<br/>2. Tính % HP, OHKO/2HKO (+mega/+zmove/+tera)<br/>3. Dự báo 2 lượt (B2) + giữ win_con<br/>4. Kiểm tra 3 biến cố Re-plan & should_think
+    Note over SG: Tầng 1 (Python, <5ms):<br/>1. Lọc chiêu 0% / no-op (Soft Masking) + an toàn Move('recharge')<br/>2. Tính % HP, OHKO/2HKO (+mega/+zmove/+tera), Hazard, Trick Room/Tailwind<br/>3. Dự báo 2 lượt (B2) + giữ win_con + xuất recommended_action<br/>4. Kiểm tra 3 biến cố Re-plan & should_think
     SG-->>UI: get_frame() luôn trả ảnh ngay (không chờ AI)
-    SG->>AG: Observation(text gọn, legal_actions, needs_replan, should_think)
+    SG->>AG: Observation(text gọn, legal_actions, needs_replan, should_think, recommended_action)
     AG->>AG: Ghim team_plan + lấy tối đa 4 kinh nghiệm (FTS5)
     AG->>LLM: POST /chat (Fast hoặc Structured JSON CoT)
-    LLM-->>AG: Trả JSON {analysis?, thought, action, subgoal, team_plan?, lesson}
-    AG->>AG: Khóa team_plan (chỉ cập nhật nếu needs_replan) + ép khớp legal_actions
+    LLM-->>AG: Trả JSON {action, thought, team_plan?, analysis?}
+    AG->>AG: Validate (tối đa 2 retry) + khóa team_plan + fallback recommended_action
     AG->>SG: Trả action + đồng bộ set_tactical_context(win_con, sack)
     SG->>SD: Gửi lệnh chọn chiêu / đổi Pokémon
-    AG-->>UI: Cập nhật thought bubble & lịch sử nước đi
+    AG-->>UI: Cập nhật thought bubble, nhịp phụ đề & đồng bộ viewer_busy
 ```
 
 ### Giải thích dễ hiểu từng bước
@@ -38,12 +38,11 @@ sequenceDiagram
    - **Bảo vệ Win-Con & chống đổi vòng tròn**: Trừ điểm nặng nếu AI định đổi `win_con` ra chịu đòn nặng (`>= 35% HP`), hoặc đổi Pokémon 2 lượt liên tiếp vô nghĩa.
    - **Event-Triggered Re-plan (Cách A)**: `team_plan` được lập ở lượt 1 và **khóa mặc định**; `ShowdownGame` chỉ mở khóa `needs_replan=True` khi xảy ra 1 trong 3 biến cố: *(1)* `win_con` ngất / dưới 20% HP, *(2)* địch lộ con mới khắc chế `win_con`, *(3)* chuyển sang Endgame (`turn >= 8` và còn `<= 2` con).
    - **Quyết định có cần suy nghĩ sâu không (`should_think`)**: Chỉ bật khi thực sự có bước ngoặt (Top 1 là Z-Move/Tera, kịch bản B2 có con đỡ bài, 2 phương án khác loại sát điểm nhau, nguy cơ bị OHKO, hoặc Endgame).
-3. **Tầng 2 (`GameAgent`) hỏi LLM**:
-   - Ghim `KẾ HOẠCH ĐỘI HÌNH (TEAM PLAN - ĐÃ KHÓA)` vào đầu prompt cùng `history[-4:]`, trạng thái `Dự bị đội ta (còn X/6 sống)` (đủ Status/Item/Ability), `SỔ TRINH SÁT ĐỊCH` đã nén (`[NGẤT]` cho con đã hạ gục), và `session_turns[-2:]` dạng siêu gọn (`Lượt N: chọn <action>` + `thought`) — không nhồi `current_subgoal` vào prompt.
-   - Lượt bình thường (`should_think=False`): hỏi ở chế độ **Fast** (~2–3s).
-   - Lượt bước ngoặt (`should_think=True`): mặc định dùng **Fast Structured JSON CoT** — yêu cầu model viết trước 1–2 câu `"analysis"` ngay trong JSON (~4–7s), vừa thông minh vừa không bị tràn 30s như `<think>` thô (trừ khi bạn cố tình bật `--native-thinking`).
+3. **Tầng 2 (`GameAgent`) hỏi LLM & Validate + Retry**:
+   - Ghim `KẾ HOẠCH ĐỘI HÌNH (TEAM PLAN - ĐÃ KHÓA)` vào đầu prompt cùng `history[-8:]`, trạng thái `Dự bị đội ta (còn X/6 sống)` (đủ Status/Item/Ability), `SỔ TRINH SÁT ĐỊCH` đã nén (`[NGẤT]` cho con đã hạ gục), và `session_turns[-2:]` dạng siêu gọn (`Lượt N: chọn <action>` + `thought`) — không nhồi `current_subgoal` vào prompt.
+   - Yêu cầu LLM xuất `"action"` và `"thought"` lên đầu JSON trước `"analysis"` (khi `enable_thinking=True`) để tránh cắt cụt; nếu `action` sai, `thought` rỗng/dính CJK hoặc thiếu `team_plan` lúc Re-plan, tự động retry tối đa 2 lần (`retry_count`, `validation_errors`) trước khi fallback về `recommended_action` Tầng 1.
 4. **An toàn tuyệt đối & Đồng bộ ngữ cảnh**:
-   - Kết quả từ LLM luôn được đối chiếu với `legal_actions` (lỗi JSON fallback về `legal_actions[0]`).
+   - Kết quả từ LLM luôn được chuẩn hóa (`_match_legal_action`) đối chiếu `legal_actions`; `ShowdownGame.step()` không phạt switch-loop sau forced-switch.
    - Sau khi `decide()` xong, `main.py` / `eval_battles.py` gọi `game.set_tactical_context(...)` để đưa danh sách `win_con`, `sack` mới nhất xuống cho Tầng 1 bảo vệ ở lượt kế tiếp mà không tạo phụ thuộc `poke-env`.
 
 ---
@@ -85,7 +84,7 @@ flowchart TD
     DL --> RUN
 ```
 
-- Lần đầu chạy sẽ mất thời gian tải model + sao lưu lên `/content/drive/MyDrive/ai-live-models`. Từ lần 2 trở đi chỉ cần copy nội bộ từ Drive sang SSD Colab.
+- Lần đầu / mặc định trên Colab dùng **`MODEL_SOURCE = 'hf_fast'`** (tải trực tiếp HF + `hf_transfer` vào `/content/models`, bật `TEXT_ONLY_MODE = True` và `VLLM_STARTUP_MODE = 'fast'` để khởi chạy song song vLLM + FastAPI + Tunnel). Khi muốn dùng cache Drive, chuyển sang `'drive_copy'` (copy 4 luồng + backup nền) hoặc `'drive_direct'`.
 - Toàn bộ log chạy được lưu ở `/content/logs/vllm.log`, `/content/logs/fastapi.log`, và `/content/logs/tunnel.log` để dễ kiểm tra khi gặp lỗi.
 
 ---

@@ -235,8 +235,121 @@ def test_verify_agent_pass_and_fail_gates() -> None:
     print("[OK] test_verify_agent_pass_and_fail_gates")
 
 
+def test_decision_validation_retry_and_smart_fallback() -> None:
+    class _RetrySpyLLM(BaseLLMClient):
+        model_id = "retry-spy"
+
+        def __init__(self, payloads: List[Any]) -> None:
+            self._payloads = list(payloads)
+            self.calls: List[Dict[str, Any]] = []
+
+        def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+            idx = min(len(self.calls), len(self._payloads) - 1)
+            self.calls.append({"enable_thinking": enable_thinking, "messages": messages})
+            item = self._payloads[idx]
+            txt = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            return LLMResult(text=txt, model=self.model_id)
+
+    # 1. Broken JSON / invalid action on attempt 0 -> valid on attempt 1 (retry_count == 1)
+    llm1 = _RetrySpyLLM(
+        [
+            {"thought": "Thử đánh bừa", "action": "move:nonexistent"},
+            {"thought": "Tung Thunderbolt dứt điểm ngay!", "action": "move:thunderbolt"},
+        ]
+    )
+    ag1 = GameAgent(llm=llm1)
+    d1 = ag1.decide("Turn 1", ["move:protect", "move:thunderbolt"], fallback_action="move:thunderbolt")
+    assert d1.retry_count == 1
+    assert d1.used_fallback is False
+    assert d1.action == "move:thunderbolt"
+    assert len(d1.validation_errors) >= 1
+    assert len(ag1.memory.session_turns) == 1
+
+    # 2. CJK thought + missing team_plan on attempts 0..1 -> attempt 2 supplies team_plan
+    llm2 = _RetrySpyLLM(
+        [
+            {"thought": "好的 tung đòn thôi!", "action": "move:thunderbolt"},
+            {"thought": "Tung Thunderbolt ngay lượt này!", "action": "move:thunderbolt"},
+            {
+                "action": "move:thunderbolt",
+                "thought": "Mở màn giữ chủ lực Garchomp cho cuối trận!",
+                "team_plan": {"win_con": ["garchomp"], "pivot_support": ["corviknight"], "sack": [], "strategy": "Giữ Garchomp quét"},
+            },
+        ]
+    )
+    ag2 = GameAgent(llm=llm2)
+    d2 = ag2.decide(
+        "Turn 1",
+        ["move:protect", "move:thunderbolt"],
+        enable_thinking=True,
+        native_thinking=True,
+        needs_replan=True,
+        fallback_action="move:thunderbolt",
+    )
+    assert d2.retry_count == 2
+    assert d2.used_fallback is False
+    assert d2.action == "move:thunderbolt"
+    assert ag2.memory.team_plan["win_con"] == ["garchomp"]
+    assert llm2.calls[0]["enable_thinking"] is True
+    assert llm2.calls[1]["enable_thinking"] is False
+    assert llm2.calls[2]["enable_thinking"] is False
+
+    # 3. Pragmatic attempt #2: missing team_plan allowed if action + thought are valid
+    llm3 = _RetrySpyLLM(
+        [
+            {"thought": "Thiếu plan", "action": "move:protect"},
+            {"thought": "Vẫn thiếu plan", "action": "move:protect"},
+            {"thought": "Đổi sang Garchomp ép nhịp ngay thôi!", "action": "switch:garchomp"},
+        ]
+    )
+    ag3 = GameAgent(llm=llm3)
+    d3 = ag3.decide(
+        "Turn 1",
+        ["move:protect", "switch:garchomp"],
+        needs_replan=True,
+        fallback_action="move:protect",
+    )
+    assert d3.retry_count == 2
+    assert d3.used_fallback is False
+    assert d3.action == "switch:garchomp"
+
+    # 4. All 3 attempts fail -> fallback_action chosen (not legal_actions[0]) & 1 session_turn recorded
+    llm4 = _RetrySpyLLM(["not json", "{bad", {"thought": "", "action": "move:invalid"}])
+    ag4 = GameAgent(llm=llm4)
+    d4 = ag4.decide(
+        "Turn 1",
+        ["move:protect", "switch:garchomp"],
+        fallback_action="switch:garchomp",
+    )
+    assert len(llm4.calls) == 3
+    assert d4.retry_count == 2
+    assert d4.used_fallback is True
+    assert d4.action == "switch:garchomp"
+    assert len(d4.validation_errors) >= 3
+    assert len(ag4.memory.session_turns) == 1
+
+    # 5. Trace logger records retry_count and validation_errors
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tp = os.path.join(tmpdir, "retry_trace.jsonl")
+        logger = AgentTraceLogger(tp, mode="w")
+        logger.log_turn(
+            episode_id="ep-retry",
+            turn_idx=1,
+            obs_text="Test",
+            legal_actions=["move:protect", "switch:garchomp"],
+            decision=d4,
+            latency_ms=88.0,
+        )
+        logger.close()
+        row = json.loads(open(tp, encoding="utf-8").read().strip())
+        assert row["retry_count"] == 2
+        assert isinstance(row["validation_errors"], list) and len(row["validation_errors"]) >= 3
+    print("[OK] test_decision_validation_retry_and_smart_fallback")
+
+
 if __name__ == "__main__":
     test_agent_decision_fallback_and_retrieved_rules()
     test_trace_logger_jsonl_and_noop()
     test_verify_agent_pass_and_fail_gates()
+    test_decision_validation_retry_and_smart_fallback()
     print("ALL AGENT TRACE & VERIFY TESTS PASSED!")

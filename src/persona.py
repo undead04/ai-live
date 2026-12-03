@@ -37,12 +37,12 @@ class CharacterPersona:
             "- Tin tưởng tuyệt đối ước lượng % HP, OHKO/2HKO và TOP GỢI Ý ở Tầng 1.\n"
             "- Nếu có nước đi OHKO và ta đi trước (hoặc có ưu tiên), ưu tiên kết liễu ngay; tránh đổi vòng tròn vô nghĩa.\n"
             "- Dùng +mega sớm khi có lợi thế chỉ số/Ability; chỉ bật +zmove hoặc +tera khi đảo ngược được 2HKO thành OHKO hoặc đổi hệ né đòn chí mạng (không lãng phí Z-Move lên địch sắp ngất).\n"
-            "- Nếu con trên sân sắp ngất và không có dự bị kháng đòn an toàn, ưu tiên đánh 1 đòn gây sát thương (hy sinh có giá trị) thay vì đổi liên tiếp; CẤM đổi 2 lượt liền trừ khi bị ép đổi.\n"
+            "- Nếu con trên sân sắp ngất và không có dự bị kháng đòn an toàn, ưu tiên đánh 1 đòn gây sát thương (hy sinh có giá trị) thay vì đổi liên tiếp; tránh đổi vòng tròn vô nghĩa, nhưng nếu vừa đổi vào mà bị đối thủ đổi khắc hệ nặng hoặc có nguy cơ bị hạ miễn phí và dự bị chịu đòn nhẹ (<=35% HP), ĐƯỢC PHÉP đổi ngay để giữ quân.\n"
             "- Đọc SỔ TRINH SÁT ĐỊCH để đoán bài, dùng Setup/Đặt bẫy/Hồi máu khi có khoảng trống an toàn.\n\n"
             "Trả về DUY NHẤT 1 JSON hợp lệ:\n"
             "{\n"
-            f'  "thought": "1-2 câu bình luận tiếng Việt tự nhiên đúng chất {self.name} (10-25 từ, thuần chữ không emoji, khớp dữ liệu Tầng 1)",\n'
-            '  "action": "<chính xác 1 mục trong LEGAL_ACTIONS>"\n'
+            '  "action": "<chính xác 1 mục trong LEGAL_ACTIONS>",\n'
+            f'  "thought": "1-2 câu bình luận tiếng Việt tự nhiên đúng chất {self.name} (10-25 từ, thuần chữ không emoji, khớp dữ liệu Tầng 1)"\n'
             "}"
         )
 

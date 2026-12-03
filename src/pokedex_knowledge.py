@@ -6,12 +6,42 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from poke_env.battle.field import Field
 from poke_env.battle.move import Move
 from poke_env.battle.move_category import MoveCategory
 from poke_env.battle.pokemon import Pokemon
 from poke_env.battle.pokemon_type import PokemonType
+from poke_env.battle.side_condition import SideCondition
 from poke_env.battle.status import Status
 from poke_env.data import GenData
+
+
+def _safe_move_attr(move: Move, attr: str, default: Any = None) -> Any:
+    """Safely read optional poke_env Move properties (e.g. Move('recharge') lacks 'flags'/'priority')."""
+    try:
+        return getattr(move, attr)
+    except (KeyError, AttributeError, TypeError):
+        return default
+
+
+def safe_move_flags(move: Move) -> set[str]:
+    """Return lowercase move flags set safely, returning empty set on incomplete move entries."""
+    raw = _safe_move_attr(move, "flags", None)
+    if not raw:
+        return set()
+    try:
+        return {str(x) for x in raw}
+    except TypeError:
+        return set()
+
+
+def safe_move_priority(move: Move) -> int:
+    """Return integer move priority safely, defaulting to 0 on missing metadata."""
+    raw = _safe_move_attr(move, "priority", 0)
+    try:
+        return int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _norm_id(val: Optional[str]) -> str:
@@ -216,6 +246,8 @@ def effective_move_multiplier(
     """Compute effective multiplier & Vietnamese warning considering type chart, Items, and Abilities."""
     if defender is None:
         return (1.0, "")
+    if _norm_id(_safe_move_attr(move, "id", "")) == "recharge":
+        return (1.0, "Đang nạp lại (Recharge)")
 
     ignores_ability = (attacker is not None) and (_norm_id(attacker.ability) in MOLD_BREAKER_ABILITIES)
     atk_ab = _norm_id(attacker.ability) if attacker is not None else ""
@@ -223,16 +255,18 @@ def effective_move_multiplier(
     def_item = known_item(defender)
     is_grounded = def_item in GROUNDING_ITEMS
     poss = [_norm_id(a) for a in (defender.possible_abilities or []) if a] if not def_ab else []
-    flags = set(getattr(move, "flags", None) or ())
-    mtype = move.type.name.upper() if move.type else ""
+    flags = safe_move_flags(move)
+    mtype = move.type.name.upper() if _safe_move_attr(move, "type", None) else ""
     def_types = {t.name.upper() for t in (defender.types or []) if t is not None}
 
     if move.category == MoveCategory.STATUS:
-        target_obj = getattr(move, "target", None)
+        target_obj = _safe_move_attr(move, "target", None)
         target_name = getattr(target_obj, "name", "") if target_obj is not None else ""
         targets_foe = target_name not in {"SELF", "ALLY_SIDE", "FOE_SIDE", "ALL", "ALLY_TEAM", "ALLIES"}
-        is_reflectable = ("reflectable" in flags) or (getattr(move, "status", None) is not None) or (
-            getattr(move, "side_condition", None) is not None
+        is_reflectable = (
+            ("reflectable" in flags)
+            or (_safe_move_attr(move, "status", None) is not None)
+            or (_safe_move_attr(move, "side_condition", None) is not None)
         )
 
         if not ignores_ability:
@@ -342,14 +376,18 @@ def effective_move_multiplier(
 
 def fmt_move_effects(mv: Move) -> str:
     """Format static Move mechanics (priority, boosts, status, heal, hazards, switch) in Vietnamese."""
+    if _norm_id(_safe_move_attr(mv, "id", "")) == "recharge":
+        return "Đang nạp lại (bắt buộc nghỉ lượt này)"
+
     tags: List[str] = []
-    if mv.priority:
-        tags.append(f"Ưu tiên {mv.priority:+d}")
-    if getattr(mv, "is_protect_move", False):
+    prio = safe_move_priority(mv)
+    if prio:
+        tags.append(f"Ưu tiên {prio:+d}")
+    if _safe_move_attr(mv, "is_protect_move", False):
         tags.append("Chặn đòn lượt này")
 
     boost_dict: Dict[str, int] = {}
-    for src in (getattr(mv, "boosts", None), getattr(mv, "self_boost", None)):
+    for src in (_safe_move_attr(mv, "boosts", None), _safe_move_attr(mv, "self_boost", None)):
         if isinstance(src, dict):
             for k, v in src.items():
                 if v and k not in boost_dict:
@@ -357,23 +395,30 @@ def fmt_move_effects(mv: Move) -> str:
     if boost_dict:
         tags.append("Boost " + " ".join(f"{k}{v:+d}" for k, v in boost_dict.items()))
 
-    if getattr(mv, "status", None):
-        tags.append(f"Gây {mv.status.name}")
-    if getattr(mv, "heal", 0):
-        tags.append(f"Hồi {int(round(float(mv.heal) * 100))}% HP")
-    if getattr(mv, "drain", 0):
-        tags.append(f"Hút {int(round(float(mv.drain) * 100))}% sát thương")
-    if getattr(mv, "recoil", 0):
-        tags.append(f"Giật {int(round(float(mv.recoil) * 100))}%")
-    if getattr(mv, "side_condition", None):
-        tags.append(f"Đặt {mv.side_condition.name}")
-    if getattr(mv, "weather", None):
-        tags.append(f"Thời tiết {mv.weather.name}")
-    if getattr(mv, "terrain", None):
-        tags.append(f"Sân {mv.terrain.name}")
-    if getattr(mv, "self_switch", False):
+    mv_status = _safe_move_attr(mv, "status", None)
+    if mv_status:
+        tags.append(f"Gây {mv_status.name}")
+    mv_heal = _safe_move_attr(mv, "heal", 0)
+    if mv_heal:
+        tags.append(f"Hồi {int(round(float(mv_heal) * 100))}% HP")
+    mv_drain = _safe_move_attr(mv, "drain", 0)
+    if mv_drain:
+        tags.append(f"Hút {int(round(float(mv_drain) * 100))}% sát thương")
+    mv_recoil = _safe_move_attr(mv, "recoil", 0)
+    if mv_recoil:
+        tags.append(f"Giật {int(round(float(mv_recoil) * 100))}%")
+    mv_sc = _safe_move_attr(mv, "side_condition", None)
+    if mv_sc:
+        tags.append(f"Đặt {mv_sc.name}")
+    mv_weather = _safe_move_attr(mv, "weather", None)
+    if mv_weather:
+        tags.append(f"Thời tiết {mv_weather.name}")
+    mv_terrain = _safe_move_attr(mv, "terrain", None)
+    if mv_terrain:
+        tags.append(f"Sân {mv_terrain.name}")
+    if _safe_move_attr(mv, "self_switch", False):
         tags.append("Tự đổi sau khi đánh")
-    if getattr(mv, "force_switch", False):
+    if _safe_move_attr(mv, "force_switch", False):
         tags.append("Ép địch đổi")
 
     return ", ".join(tags)
@@ -400,8 +445,8 @@ def _stage_mult(stage: int) -> float:
     return (2.0 + stage) / 2.0 if stage >= 0 else 2.0 / (2.0 - stage)
 
 
-def compare_speed(me: Pokemon, opp: Optional[Pokemon]) -> str:
-    """Compare relative speed advantage between own and opponent active Pokémon, including items."""
+def compare_speed(me: Pokemon, opp: Optional[Pokemon], battle: Optional[Any] = None) -> str:
+    """Compare relative speed advantage between own and opponent active Pokémon, including items, Tailwind & Trick Room."""
     if opp is None:
         return ""
     me_base = int((me.base_stats or {}).get("spe") or 0)
@@ -423,18 +468,41 @@ def compare_speed(me: Pokemon, opp: Optional[Pokemon]) -> str:
     me_eff *= me_item_mult
     opp_eff *= opp_item_mult
 
+    field_notes: List[str] = []
+    trick_room = False
+    if battle is not None:
+        own_scs = getattr(battle, "side_conditions", None) or {}
+        opp_scs = getattr(battle, "opponent_side_conditions", None) or {}
+        if SideCondition.TAILWIND in own_scs:
+            me_eff *= 2.0
+            field_notes.append("Ta có Tailwind")
+        if SideCondition.TAILWIND in opp_scs:
+            opp_eff *= 2.0
+            field_notes.append("Địch có Tailwind")
+        fields = getattr(battle, "fields", None) or {}
+        if Field.TRICK_ROOM in fields:
+            trick_room = True
+            field_notes.append("Trick Room (chậm đi trước)")
+
     item_notes: List[str] = []
     if me_item_mult != 1.0:
         item_notes.append(f"Ta: {me_item} x{me_item_mult:g}")
     if opp_item_mult != 1.0:
         item_notes.append(f"Địch: {opp_item} x{opp_item_mult:g}")
     item_suffix = f" | Item: {', '.join(item_notes)}" if item_notes else ""
+    field_suffix = f" | {', '.join(field_notes)}" if field_notes else ""
 
-    if me_eff > opp_eff * 1.05:
-        return f"Tốc độ: Ta có lợi thế (Base Spe {me_base} vs {opp_base}){item_suffix}"
-    if opp_eff > me_eff * 1.05:
-        return f"Tốc độ: Địch có lợi thế (Base Spe {me_base} vs {opp_base}){item_suffix}"
-    return f"Tốc độ: Ngang nhau (Base Spe {me_base} vs {opp_base}){item_suffix}"
+    if trick_room:
+        if me_eff < opp_eff * 0.95:
+            return f"Tốc độ: Ta có lợi thế (Base Spe {me_base} vs {opp_base}){item_suffix}{field_suffix}"
+        if opp_eff < me_eff * 0.95:
+            return f"Tốc độ: Địch có lợi thế (Base Spe {me_base} vs {opp_base}){item_suffix}{field_suffix}"
+    else:
+        if me_eff > opp_eff * 1.05:
+            return f"Tốc độ: Ta có lợi thế (Base Spe {me_base} vs {opp_base}){item_suffix}{field_suffix}"
+        if opp_eff > me_eff * 1.05:
+            return f"Tốc độ: Địch có lợi thế (Base Spe {me_base} vs {opp_base}){item_suffix}{field_suffix}"
+    return f"Tốc độ: Ngang nhau (Base Spe {me_base} vs {opp_base}){item_suffix}{field_suffix}"
 
 
 def defensive_risk(defender: Pokemon, attacker: Optional[Pokemon]) -> str:

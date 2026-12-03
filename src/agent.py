@@ -30,6 +30,8 @@ class AgentDecision:
     used_thinking: bool = False
     raw: str = ""
     used_fallback: bool = False
+    retry_count: int = 0
+    validation_errors: List[str] = field(default_factory=list)
     retrieved_rules: List[str] = field(default_factory=list)
 
 
@@ -54,10 +56,10 @@ class AgentMemory:
             "team_plan": dict(self.team_plan),
             "team_plan_version": self.team_plan_version,
             "team_plan_history": list(self.team_plan_history[-4:]),
-            "session_turns": self.session_turns[-10:],
+            "session_turns": self.session_turns[-16:],
             "session_summary": self.session_summary,
             "lessons": self.lessons[-5:],
-            "history": self.history[-16:],
+            "history": self.history[-24:],
             "step_count": self.step_count,
             "episode_id": self.episode_id,
         }
@@ -66,7 +68,7 @@ class AgentMemory:
     def from_dict(cls, data: Dict[str, Any], default_goal: str = DEFAULT_GAME_GOAL) -> "AgentMemory":
         raw_turns = data.get("session_turns") or []
         clean_turns: List[Dict[str, str]] = []
-        for item in raw_turns[-10:]:
+        for item in raw_turns[-16:]:
             if isinstance(item, dict) and ("user" in item or "assistant" in item):
                 clean_turns.append(
                     {
@@ -87,10 +89,21 @@ class AgentMemory:
             session_turns=clean_turns,
             session_summary=str(data.get("session_summary") or ""),
             lessons=[str(x) for x in (data.get("lessons") or [])[-5:] if x],
-            history=[str(x) for x in (data.get("history") or [])[-16:] if x],
+            history=[str(x) for x in (data.get("history") or [])[-24:] if x],
             step_count=int(data.get("step_count") or 0),
             episode_id=str(data.get("episode_id") or ""),
         )
+
+
+def _norm_action_part(val: str) -> str:
+    return re.sub(r"[^a-z0-9+]", "", (val or "").lower())
+
+
+def _action_norm_key(act: str) -> str:
+    if ":" in act:
+        pfx, rest = act.split(":", 1)
+        return f"{pfx.strip().lower()}:{_norm_action_part(rest)}"
+    return _norm_action_part(act)
 
 
 def _match_legal_action(candidate: str, legal_actions: List[str]) -> Optional[str]:
@@ -100,7 +113,47 @@ def _match_legal_action(candidate: str, legal_actions: List[str]) -> Optional[st
     if clean in legal_actions:
         return clean
     lower_map = {act.lower(): act for act in legal_actions}
-    return lower_map.get(clean.lower())
+    if clean.lower() in lower_map:
+        return lower_map[clean.lower()]
+
+    norm_map = {_action_norm_key(act): act for act in legal_actions}
+    if ":" in clean:
+        norm_full = _action_norm_key(clean)
+        return norm_map.get(norm_full)
+
+    bare = _norm_action_part(clean)
+    if not bare:
+        return None
+    for candidate_key in (f"move:{bare}", f"switch:{bare}", bare):
+        if candidate_key in norm_map:
+            return norm_map[candidate_key]
+    return None
+
+
+def _validate_decision_payload(
+    data: Dict[str, Any],
+    legal_actions: List[str],
+    *,
+    replan_active: bool = False,
+    allow_missing_team_plan: bool = False,
+) -> List[str]:
+    """Validate parsed LLM JSON payload for legal action, clean Vietnamese thought, and optional team_plan."""
+    errors: List[str] = []
+    raw_action = str(data.get("action") or "").strip()
+    if _match_legal_action(raw_action, legal_actions) is None:
+        errors.append(f"action '{raw_action}' không nằm trong LEGAL_ACTIONS")
+
+    thought = str(data.get("thought") or "").strip()
+    if len(thought) < 5:
+        errors.append("thought rỗng hoặc quá ngắn (cần >=5 ký tự)")
+    elif re.search(r"[\u4e00-\u9fff]", thought):
+        errors.append("thought chứa ký tự tiếng Trung (chỉ dùng tiếng Việt)")
+
+    if replan_active and not allow_missing_team_plan:
+        if not _normalize_team_plan(data.get("team_plan")):
+            errors.append("thiếu team_plan hợp lệ (cần win_con, pivot_support, sack, strategy)")
+
+    return errors
 
 
 def _truncate(text: str, max_chars: int) -> str:
@@ -123,12 +176,30 @@ _CLAIM_KEYWORDS = (
 )
 
 
+_BLATANT_TYPE_SPAM = (
+    "vũ khí", "hủy diệt", "huỷ diệt", "hiệu quả kép", "type là",
+)
+
+_MECHANIC_KEYWORDS = {
+    "ability", "item", "hazard", "stealth", "spikes", "toxicspikes", "stickyweb",
+    "boots", "heavydutyboots", "choice", "scarf", "band", "specs", "leftovers",
+    "lifeorb", "regenerator", "levitate", "unaware", "intimidate", "flashfire",
+    "waterabsorb", "stormdrain", "protect", "substitute", "tera", "trick",
+    "tailwind", "setup", "pivot", "priority", "bẫy", "hồi máu", "tốc độ",
+    "ưu tiên", "archetype", "stall", "offense", "willowisp", "thunderwave", "toxic",
+}
+
+
 def _is_type_chart_claim(text: str) -> bool:
-    """Reject generic type-matchup claims already computed deterministically by pokedex_knowledge."""
+    """Reject generic type-matchup spam while keeping real mechanics/ability/item/hazard lessons."""
     lower = (text or "").lower()
     if not lower.strip():
         return False
+    if any(marker in lower for marker in _BLATANT_TYPE_SPAM):
+        return True
     tokens = set(re.findall(r"\w+", lower))
+    if tokens & _MECHANIC_KEYWORDS:
+        return False
     type_hits = len(tokens & _TYPE_TOKENS)
     return type_hits >= 2 or (type_hits >= 1 and any(kw in lower for kw in _CLAIM_KEYWORDS))
 
@@ -244,6 +315,7 @@ class GameAgent:
         self.memory = AgentMemory(grand_goal=game_goal)
         self._episode_lessons: List[Tuple[str, str, str]] = []
         self._episode_retrieved_ids: Set[int] = set()
+        self._episode_retrieved_counts: Dict[int, int] = {}
         self.last_reflection_lessons: List[str] = []
 
     def start_episode(self, episode_id: str) -> None:
@@ -258,6 +330,7 @@ class GameAgent:
         self.memory.team_plan_history.clear()
         self._episode_lessons.clear()
         self._episode_retrieved_ids.clear()
+        self._episode_retrieved_counts.clear()
 
     def _build_messages(
         self,
@@ -298,7 +371,7 @@ class GameAgent:
         if recalled:
             parts.append("KINH NGHIỆM ĐÃ HỌC:\n" + "\n".join(f"- {item}" for item in recalled))
         if self.memory.history:
-            parts.append("Nước đi gần đây: " + " -> ".join(self.memory.history[-4:]))
+            parts.append("Nước đi gần đây: " + " -> ".join(self.memory.history[-8:]))
         if recent_turns:
             parts.append(
                 'Lưu ý thoại: Đổi cách mở đầu và sắc thái câu "thought" khác 2 lượt trước; '
@@ -309,7 +382,7 @@ class GameAgent:
         if replan_active:
             why = f" ({replan_reason})" if replan_reason else ""
             parts.append(
-                f'(CẬP NHẬT TEAM PLAN{why}: ngoài "thought", "action", '
+                f'(CẬP NHẬT TEAM PLAN{why}: ngoài "action", "thought", '
                 'hãy thêm "team_plan": {"win_con": ["<tên pokémon chủ lực>"], '
                 '"pivot_support": ["<tên tank/support>"], "sack": ["<tên có thể hy sinh>"], '
                 '"strategy": "1 câu kế hoạch tổng quát"}.)'
@@ -319,8 +392,8 @@ class GameAgent:
                 parts.append("(Suy luận NGẮN GỌN tối đa 2-3 câu trong phần suy nghĩ rồi xuất JSON ngay.)")
             else:
                 parts.append(
-                    '(Lượt bước ngoặt: trả về JSON có thêm trường "analysis" ĐẦU TIÊN '
-                    'gồm 1-2 câu phân tích kèo/tốc độ/Tera rồi mới đến "thought", "action".)'
+                    '(Lượt bước ngoặt: trả về JSON xuất "action" và "thought" TRƯỚC, '
+                    'sau đó thêm "analysis" thật ngắn 1-2 câu (<=25 từ) phân tích kèo/tốc độ/Tera.)'
                 )
         user_text = "\n\n".join(parts)
 
@@ -341,19 +414,19 @@ class GameAgent:
             f'{{"action": "{decision.action}", "thought": "{_truncate(decision.thought, 90)}"}}'
         )
         self.memory.session_turns.append({"user": compact_user, "assistant": compact_assistant})
-        if len(self.memory.session_turns) > 10:
-            evicted = self.memory.session_turns[:-10]
-            self.memory.session_turns = self.memory.session_turns[-10:]
-            evicted_note = "; ".join(t["user"] for t in evicted[-3:])
+        if len(self.memory.session_turns) > 16:
+            evicted = self.memory.session_turns[:-16]
+            self.memory.session_turns = self.memory.session_turns[-16:]
+            evicted_note = "; ".join(t["user"] for t in evicted[-4:])
             self.memory.session_summary = _truncate(
                 f"{self.memory.session_summary} | {evicted_note}".strip(" |"),
-                600,
+                900,
             )
 
         if decision.subgoal:
             self.memory.current_subgoal = decision.subgoal
         self.memory.history.append(decision.action)
-        self.memory.history = self.memory.history[-16:]
+        self.memory.history = self.memory.history[-24:]
         self.memory.step_count += 1
 
         if decision.lesson and not _is_type_chart_claim(decision.lesson) and not _is_garbage_lesson(decision.lesson):
@@ -371,11 +444,16 @@ class GameAgent:
         replan_reason: str = "",
         situation_tags: Optional[List[str]] = None,
         opp_archetype: str = "",
+        max_retries: int = 2,
+        fallback_action: Optional[str] = None,
     ) -> AgentDecision:
         if not legal_actions:
             raise ValueError("legal_actions must not be empty.")
 
         replan_active = bool(needs_replan or not self.memory.team_plan)
+        require_team_plan = bool(needs_replan)
+        best_fallback = _match_legal_action(str(fallback_action or ""), legal_actions) or legal_actions[0]
+
         eff_tags = list(situation_tags or [])
         if replan_active and "team_plan" not in eff_tags:
             eff_tags.insert(0, "team_plan")
@@ -394,6 +472,7 @@ class GameAgent:
                     )
                 for rid, txt in pairs:
                     self._episode_retrieved_ids.add(rid)
+                    self._episode_retrieved_counts[rid] = self._episode_retrieved_counts.get(rid, 0) + 1
                     recalled.append(txt)
             else:
                 recalled = self.knowledge_base.retrieve(self.topic, observation_text, limit=4)
@@ -416,74 +495,168 @@ class GameAgent:
         used_thinking = False
         model_name = getattr(self.llm, "model_id", "")
         send_native = bool(enable_thinking and native_thinking)
-        budget = 380 if replan_active else (320 if enable_thinking else 256)
+        if replan_active and enable_thinking:
+            budget = 512
+        elif enable_thinking:
+            budget = 440
+        elif replan_active:
+            budget = 380
+        else:
+            budget = 300
 
-        try:
-            result = self.llm.chat(
-                messages,
-                json_mode=True,
-                enable_thinking=send_native,
-                max_tokens=budget,
-                tier="smart" if send_native else "fast",
-            )
-            raw_text = result.text
-            model_name = result.model or model_name
-            data = parse_json_loose(raw_text)
-            used_thinking = bool(
-                result.used_thinking or (enable_thinking and bool(str(data.get("analysis") or "").strip()))
-            )
-            if replan_active:
-                parsed_plan = _normalize_team_plan(data.get("team_plan"))
-                if parsed_plan:
-                    self.memory.team_plan = parsed_plan
-                    self.memory.team_plan_version += 1
-                    self.memory.team_plan_history.append(
-                        {
-                            "version": self.memory.team_plan_version,
-                            "turn": self.memory.step_count + 1,
-                            "reason": replan_reason or "Lượt 1",
-                            "plan": dict(parsed_plan),
-                        }
+        retries_allowed = max(0, int(max_retries))
+        all_validation_errors: List[str] = []
+        last_err_summary = ""
+        decision: Optional[AgentDecision] = None
+
+        for attempt in range(retries_allowed + 1):
+            is_retry = attempt > 0
+            cur_messages = list(messages)
+            if is_retry:
+                plan_hint = ', "team_plan": {"win_con":[...],"pivot_support":[...],"sack":[...],"strategy":"..."}' if require_team_plan else ""
+                legal_preview = " | ".join(legal_actions[:14])
+                cur_messages.append({"role": "assistant", "content": raw_text or "{}"})
+                cur_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Đầu ra vừa rồi bị lỗi: {last_err_summary}.\n"
+                            f"LEGAL_ACTIONS: {legal_preview}\n"
+                            f'Hãy trả về DUY NHẤT 1 JSON hợp lệ NGẮN GỌN đặt "action" và "thought" lên đầu: '
+                            f'{{"action": "<chọn 1 mục từ LEGAL_ACTIONS>", "thought": "1 câu tiếng Việt tự nhiên (10-20 từ)"{plan_hint}}}'
+                        ),
+                    }
+                )
+
+            try:
+                result = self.llm.chat(
+                    cur_messages,
+                    json_mode=True,
+                    enable_thinking=(False if is_retry else send_native),
+                    max_tokens=max(budget, 320) if is_retry else budget,
+                    tier="fast" if is_retry else ("smart" if send_native else "fast"),
+                )
+                raw_text = result.text
+                model_name = result.model or model_name
+                data = parse_json_loose(raw_text)
+                used_thinking = bool(
+                    (not is_retry and result.used_thinking)
+                    or (enable_thinking and bool(str(data.get("analysis") or "").strip()))
+                )
+
+                val_errors = _validate_decision_payload(
+                    data,
+                    legal_actions,
+                    replan_active=require_team_plan,
+                    allow_missing_team_plan=(attempt >= retries_allowed),
+                )
+                if not val_errors:
+                    matched = _match_legal_action(str(data.get("action") or ""), legal_actions) or best_fallback
+                    thought = str(data.get("thought") or "").strip()
+                    subgoal = str(data.get("subgoal") or data.get("current_subgoal") or "").strip()
+                    lesson = str(data.get("lesson") or "").strip()
+                    if replan_active:
+                        parsed_plan = _normalize_team_plan(data.get("team_plan"))
+                        if parsed_plan:
+                            self.memory.team_plan = parsed_plan
+                            self.memory.team_plan_version += 1
+                            self.memory.team_plan_history.append(
+                                {
+                                    "version": self.memory.team_plan_version,
+                                    "turn": self.memory.step_count + 1,
+                                    "reason": replan_reason or "Lượt 1",
+                                    "plan": dict(parsed_plan),
+                                }
+                            )
+                            self.memory.team_plan_history = self.memory.team_plan_history[-4:]
+
+                    decision = AgentDecision(
+                        thought=thought,
+                        action=matched,
+                        lesson=lesson,
+                        subgoal=subgoal,
+                        model=model_name,
+                        used_thinking=used_thinking,
+                        raw=raw_text,
+                        used_fallback=False,
+                        retry_count=attempt,
+                        validation_errors=list(all_validation_errors),
+                        retrieved_rules=list(recalled),
                     )
-                    self.memory.team_plan_history = self.memory.team_plan_history[-4:]
+                    break
 
-            raw_action = str(data.get("action") or "")
-            matched = _match_legal_action(raw_action, legal_actions)
-            thought = str(data.get("thought") or "").strip()
-            subgoal = str(data.get("subgoal") or data.get("current_subgoal") or "").strip()
-            lesson = str(data.get("lesson") or "").strip()
+                all_validation_errors.extend(val_errors)
+                last_err_summary = "; ".join(val_errors)
+                if attempt < retries_allowed:
+                    continue
 
-            used_fallback = False
-            if matched is None:
-                used_fallback = True
-                matched = legal_actions[0]
-                if not thought:
-                    thought = f"Đầu ra chưa khớp lựa chọn, đánh an toàn bằng {matched}!"
+                # Exhausted retries: salvage valid legal action if only thought failed
+                matched = _match_legal_action(str(data.get("action") or ""), legal_actions)
+                raw_thought = re.sub(r"[\u4e00-\u9fff]+", "", str(data.get("thought") or "")).strip()
+                subgoal = str(data.get("subgoal") or data.get("current_subgoal") or "").strip()
+                lesson = str(data.get("lesson") or "").strip()
+                if matched is not None:
+                    safe_thought = raw_thought if len(raw_thought) >= 5 else f"Quyết định tung {matched} ngay lượt này!"
+                    decision = AgentDecision(
+                        thought=safe_thought,
+                        action=matched,
+                        lesson=lesson,
+                        subgoal=subgoal,
+                        model=model_name,
+                        used_thinking=used_thinking,
+                        raw=raw_text,
+                        used_fallback=False,
+                        retry_count=attempt,
+                        validation_errors=list(all_validation_errors),
+                        retrieved_rules=list(recalled),
+                    )
                 else:
-                    thought = f"{thought} (chọn mặc định {matched})"
-            elif not thought:
-                thought = f"Quyết định tung {matched} ngay lượt này!"
+                    fb_thought = (
+                        f"{raw_thought} (chọn an toàn {best_fallback})"
+                        if raw_thought
+                        else f"Đầu ra chưa khớp lựa chọn, đánh an toàn bằng {best_fallback}!"
+                    )
+                    decision = AgentDecision(
+                        thought=fb_thought,
+                        action=best_fallback,
+                        lesson=lesson,
+                        subgoal=subgoal,
+                        model=model_name,
+                        used_thinking=used_thinking,
+                        raw=raw_text,
+                        used_fallback=True,
+                        retry_count=attempt,
+                        validation_errors=list(all_validation_errors),
+                        retrieved_rules=list(recalled),
+                    )
+            except Exception as exc:
+                err_txt = f"LLM error: {exc}"
+                all_validation_errors.append(err_txt)
+                last_err_summary = err_txt
+                if attempt >= retries_allowed:
+                    print(f"[GameAgent] LLM error ({exc}), falling back to {best_fallback}", flush=True)
+                    decision = AgentDecision(
+                        thought=f"Kết nối AI hơi lag xíu, chọn nhanh {best_fallback}!",
+                        action=best_fallback,
+                        model=model_name,
+                        used_thinking=False,
+                        raw=raw_text,
+                        used_fallback=True,
+                        retry_count=attempt,
+                        validation_errors=list(all_validation_errors),
+                        retrieved_rules=list(recalled),
+                    )
 
+        if decision is None:
             decision = AgentDecision(
-                thought=thought,
-                action=matched,
-                lesson=lesson,
-                subgoal=subgoal,
-                model=model_name,
-                used_thinking=used_thinking,
-                raw=raw_text,
-                used_fallback=used_fallback,
-                retrieved_rules=list(recalled),
-            )
-        except Exception as exc:
-            print(f"[GameAgent] LLM error ({exc}), falling back to {legal_actions[0]}", flush=True)
-            decision = AgentDecision(
-                thought=f"Kết nối AI hơi lag xíu, chọn nhanh {legal_actions[0]}!",
-                action=legal_actions[0],
+                thought=f"Đầu ra chưa hợp lệ, chọn nhanh {best_fallback}!",
+                action=best_fallback,
                 model=model_name,
                 used_thinking=False,
                 raw=raw_text,
                 used_fallback=True,
+                retry_count=retries_allowed,
+                validation_errors=list(all_validation_errors),
                 retrieved_rules=list(recalled),
             )
 
@@ -493,15 +666,27 @@ class GameAgent:
     def _reflect_on_battle_tagged(
         self, summary: str, won: bool, battle_log: str
     ) -> List[Tuple[str, str]]:
-        """Extract up to 2 tagged tactical lessons (no species names or type chart) from battle + team plans."""
+        """Extract up to 2 tagged tactical lessons (won vs lost aware, no species names) from battle + team plans."""
         if not battle_log.strip() or self.llm is None:
             return []
         try:
             tags_str = "|".join(sorted(VALID_LESSON_TAGS))
+            if won:
+                outcome_rule = (
+                    "Trận này TA THẮNG: hãy rút tối đa 2 yếu tố then chốt giúp giành thắng lợi hoặc giữ nhịp thắng "
+                    "(vd giữ Win-Con, đọc Item/Ability/Speed, tận dụng Tera/bẫy). "
+                    "TUYỆT ĐỐI KHÔNG bịa chuyện đội hình sụp đổ, mất chủ lực hay lỗi thua trận."
+                )
+            else:
+                outcome_rule = (
+                    "Trận này TA THUA: chỉ rút tối đa 2 sai lầm chí mạng CÓ THẬT trong nhật ký trận "
+                    "(vd bỏ mặc bẫy/setup, đoán sai Item/Ability/tốc độ, mất chủ lực sớm hoặc dùng Tera lãng phí)."
+                )
             sys_msg = (
                 "Bạn là huấn luyện viên Pokémon. Đọc nhật ký trận và lịch sử TEAM PLAN để rút tối đa "
                 "2 bài học CHIẾN THUẬT tổng quát ngắn (<=25 từ). "
-                "CẤM nhắc tên loài Pokémon cụ thể (chỉ gọi Sweeper/Tank/Pivot/Hazard) và CẤM viết bảng khắc hệ. "
+                f"{outcome_rule} "
+                "CẤM nhắc tên loài Pokémon cụ thể; tập trung vào cơ chế Ability, Item, tốc độ, bẫy, setup, hồi máu, Tera hoặc kiểu đội hình địch, và CẤM viết bảng khắc hệ. "
                 f'Trả về DUY NHẤT JSON {{"lessons": [{{"tag": "{tags_str}", "content": "..."}}]}}'
             )
             outcome_label = "Thắng" if won else "Thua"
@@ -594,8 +779,17 @@ class GameAgent:
                     tera_turn=int(telemetry.get("tera_turn") or 0),
                 )
             if self._episode_retrieved_ids:
+                if len(self._episode_retrieved_counts) <= 3:
+                    target_ids = self._episode_retrieved_ids
+                else:
+                    ranked_rids = sorted(
+                        self._episode_retrieved_counts.items(),
+                        key=lambda kv: kv[1],
+                        reverse=True,
+                    )
+                    target_ids = {rid for rid, _ in ranked_rids[:3]}
                 self.knowledge_base.reinforce_ids(
-                    self._episode_retrieved_ids,
+                    target_ids,
                     0.5 if won else -0.5,
                 )
             if won:
@@ -618,7 +812,10 @@ class GameAgent:
                             step=self.memory.step_count,
                         )
                     if hasattr(self.knowledge_base, "promote_if_pending"):
-                        self.knowledge_base.promote_if_pending(self.topic, lesson_text)
+                        try:
+                            self.knowledge_base.promote_if_pending(self.topic, lesson_text, tag=l_tag)
+                        except TypeError:
+                            self.knowledge_base.promote_if_pending(self.topic, lesson_text)
                     if lesson_text not in self.memory.lessons:
                         self.memory.lessons.append(lesson_text)
                         self.memory.lessons = self.memory.lessons[-5:]
@@ -641,3 +838,4 @@ class GameAgent:
 
         self._episode_lessons.clear()
         self._episode_retrieved_ids.clear()
+        self._episode_retrieved_counts.clear()

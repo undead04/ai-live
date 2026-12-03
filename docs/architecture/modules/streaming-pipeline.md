@@ -5,22 +5,22 @@ Nhóm module này chịu trách nhiệm điều phối vòng lặp 30fps, dựng
 ---
 
 ## 1. [src/config.py](../../../src/config.py)
-- **`StreamConfig`**: Dataclass đọc toàn bộ cấu hình từ biến môi trường (`STREAM_MODE`, `YOUTUBE_STREAM_KEY`, `GAME_BACKEND`, `COLAB_API_URL`, `PREVIEW_PORT`, `AI_MEMORY_PATH`, `AI_KNOWLEDGE_DB_PATH`, v.v.).
+- **`StreamConfig`**: Dataclass đọc toàn bộ cấu hình từ biến môi trường (`STREAM_MODE`, `YOUTUBE_STREAM_KEY`, `GAME_BACKEND`, `COLAB_API_URL`, `PREVIEW_PORT`, `POST_BATTLE_DELAY_SEC`, `VIEWER_TURN_SYNC_TIMEOUT_SEC`, `MIN_SUBTITLE_READ_SEC`, `AI_MEMORY_PATH`, `AI_KNOWLEDGE_DB_PATH`, v.v.).
 
 ## 2. [src/main.py](../../../src/main.py)
 - Điểm vào CLI (`python -m src.main`) với các cờ `--mock`, `--game dummy|showdown`, `--opponent`, `--colab-url`, `--max-seconds`, `--reset-kb`, `--trace`.
 - Khởi tạo `StreamConfig`, `BaseGame`, `SelfLearningKnowledgeBase`, `BaseLLMClient`, `GameAgent`, `AgentTraceLogger`, `StreamRenderer`, `LivePreviewServer`, `FFmpegStreamer`.
-- Vòng lặp chính duy trì tốc độ khung hình `30fps`, chạy `think_worker` ở thread nền (tự động phát hiện `battle_tag` mới để gọi `agent.start_episode()` và truyền `game.battle_log()` vào `agent.learn_from_result()` cuối trận), và tự động lưu `AgentMemory` mỗi `180s` (cũng như khi thoát chương trình).
+- Vòng lặp chính duy trì tốc độ khung hình `30fps`, chạy `think_worker` ở thread nền (đồng bộ `viewer_busy`/`min_subtitle_read_sec` khi có trình duyệt kết nối, truyền `fallback_action=recommended_action`, cập nhật thoại trước `game.step()`, chờ hoạt ảnh kết trận rồi mới bật transition đếm ngược và `reset()`).
 
 ## 3. [src/renderer.py](../../../src/renderer.py)
-- **`StreamRenderer`**: Ghép khung hình game (`640×480`) cùng tiêu đề, badge `LIVE`, thẻ suy nghĩ AI (hiệu ứng typewriter 2 ký tự/frame), mục tiêu chiến thuật, lịch sử nước đi và thanh telemetry (`SCENE`, `BRAIN`, `SESSION`, `KB`) thành ảnh RGB `1280×720`.
+- **`StreamRenderer`**: Ghép khung hình game (`640×480`) cùng tiêu đề, badge `LIVE`, thẻ suy nghĩ AI, mục tiêu chiến thuật, lịch sử nước đi và thanh telemetry thành ảnh RGB `1280×720`.
 
 ## 4. [src/preview.py](../../../src/preview.py) & [src/preview_ui/](../../../src/preview_ui/index.html)
-- **`LivePreviewServer`**: HTTP server đa luồng (`_ReusableThreadingHTTPServer`) chạy mặc định tại `http://localhost:8080`, phục vụ **Web Broadcast Studio 16:9 60fps** (thân thiện với OBS `?obs=1` / phím `T` và Demo Sandbox phím `D`):
-  - `/` (`src/preview_ui/{index.html,styles.css,app.js}`): Sân khấu game + Manga Thought Bubble trên đầu VTuber + Phụ đề YouTube highlight từ khóa + Toast sự kiện.
-  - `/game.mjpg`: Luồng MJPEG thô sắc nét của khung hình game (`update_game_frame`).
-  - `/api/state`: Trạng thái JSON thời gian thực (`mood`, `thought`, `subgoal`, `thinking_cues`, `wins`/`losses`, `toasts`).
-  - `/assets/vtuber/<mood>.png`: Bộ sprite PNGTuber 4 biểu cảm (`idle`, `thinking`, `hype`, `panic`) trong `assets/vtuber/` (tách nền qua [scripts/chroma_key_vtuber.py](../../../scripts/chroma_key_vtuber.py), có SVG fallback).
+- **`LivePreviewServer`**: HTTP server đa luồng (`_ReusableThreadingHTTPServer`) chạy mặc định tại `http://localhost:8080`, phục vụ **YouTube 16:9 Live Preview**:
+  - `/` (`src/preview_ui/{index.html,styles.css,app.js}`): Bố cục 2 cột — trái (`78%`) nhúng `showdown_stage.html`, phải (`22%`) chứa bóng thoại Aria (hàng đợi `pendingThought` giữ nhịp đọc phụ đề) + PNGTuber 7 biểu cảm.
+  - `/showdown-stage` (`src/preview_ui/showdown_stage.html`): Nhúng `battle.js` full khung sân đấu (ẩn hoàn toàn `.battle-log`, phóng to `#arena-pane` 100%), poll `/api/battle-protocol` gửi kèm `viewer_battle_id`, `viewer_ended`, `viewer_busy`, tự điều tiết tốc độ animation nhẹ nhàng (`syncAnimationSpeed`) và chỉ bật overlay thắng/thua khi hết queue.
+  - `/game.mjpg`, `/api/state`, `/api/battle-protocol`: Luồng MJPEG fallback, trạng thái Aria và delta Showdown protocol + trạng thái transition kết trận.
+  - `/assets/vtuber/<mood>.png`: Bộ sprite PNGTuber 7 biểu cảm (`idle`, `thinking`, `hype`, `panic`, `smug`, `salty`, `ko`, có SVG fallback).
   - `/legacy` & `/stream.mjpg`: Giữ nguyên bản xem MJPEG 720p từ `StreamRenderer` để tương thích ngược (chặn path traversal ở `/static/` và `/assets/vtuber/`).
 
 ## 5. [src/streamer.py](../../../src/streamer.py)

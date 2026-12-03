@@ -24,8 +24,11 @@
   let demoOverride = false;
   let currentMood = "idle";
   let fullThought = "Hé lô mấy ông, bổn AI 9000 IQ lên sóng rồi đây, nay vào Showdown gáy ez cho cả nhà xem!";
+  let pendingThought = null;
   let revealedChars = fullThought.length;
   let lastTypeTick = performance.now();
+  let thoughtShownAt = performance.now();
+  const MIN_SUBTITLE_DWELL_MS = 1400;
 
   function resolveSpriteMood(mood) {
     let cur = ALL_MOODS.includes(mood) ? mood : "idle";
@@ -98,23 +101,40 @@
       actionPillEl.textContent = "ĐANG TÍNH...";
     }
 
-    const nextThought = String(st.thought || "");
+    const nextThought = String(st.thought || "").trim();
     if (nextThought && nextThought !== fullThought) {
-      fullThought = nextThought;
-      revealedChars = 0;
+      const now = performance.now();
+      const finishedCurrent = revealedChars >= fullThought.length;
+      const dwelledEnough = (now - thoughtShownAt) >= MIN_SUBTITLE_DWELL_MS;
+      const urgentStatus = status === "WON" || status === "LOST";
+      if (urgentStatus || (finishedCurrent && dwelledEnough)) {
+        fullThought = nextThought;
+        pendingThought = null;
+        revealedChars = 0;
+        thoughtShownAt = now;
+      } else {
+        pendingThought = nextThought;
+      }
     }
   }
 
-  // Smooth 60fps typewriter + speaking bounce
+  // Smooth 60fps typewriter + speaking bounce with readable dwell pacing
   function tickAnimation(now) {
     if (revealedChars < fullThought.length) {
-      if (now - lastTypeTick >= 18) {
+      if (now - lastTypeTick >= 24) {
         revealedChars = Math.min(fullThought.length, revealedChars + 2);
         lastTypeTick = now;
       }
       vtuberRigEl.classList.add("speaking");
     } else {
       vtuberRigEl.classList.remove("speaking");
+      if (pendingThought && (now - thoughtShownAt) >= MIN_SUBTITLE_DWELL_MS) {
+        fullThought = pendingThought;
+        pendingThought = null;
+        revealedChars = 0;
+        thoughtShownAt = now;
+        lastTypeTick = now;
+      }
     }
     subtitleEl.innerHTML = highlightSubtitle(fullThought.slice(0, revealedChars));
     requestAnimationFrame(tickAnimation);

@@ -98,6 +98,7 @@ def test_preview_broadcast_routes_and_security() -> None:
             assert r_stage.status_code == 200
             assert "play.pokemonshowdown.com/js/battle.js" in r_stage.text
             assert "/api/battle-protocol" in r_stage.text
+            assert "backlog > 12" in r_stage.text and "backlog > 6" in r_stage.text
 
             # Battle protocol delta & reset assertions
             srv.update_battle_protocol(
@@ -145,6 +146,10 @@ def test_preview_broadcast_routes_and_security() -> None:
 
             r_js = requests.get(f"{base}/static/app.js", timeout=5)
             assert r_js.status_code == 200 and "/api/state" in r_js.text
+            assert "pendingThought" in r_js.text and "MIN_SUBTITLE_DWELL_MS" in r_js.text
+            from src.config import StreamConfig
+            cfg = StreamConfig()
+            assert cfg.viewer_turn_sync_timeout_sec >= 1.0 and cfg.min_subtitle_read_sec >= 1.0
 
             r_png = requests.get(f"{base}/assets/vtuber/idle.png", timeout=5)
             assert r_png.status_code == 200 and r_png.headers["Content-Type"].startswith("image/png")

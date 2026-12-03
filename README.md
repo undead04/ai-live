@@ -28,17 +28,19 @@ flowchart LR
 
 ### Trong 1 lượt đấu diễn ra chuyện gì?
 1. **Tầng 1 — Python tính trước (`src/tactical_engine.py` & `src/pokedex_knowledge.py`)**:
-   - Tính ước lượng **`% HP`** gây ra và sát thương nhận vào (`CHẮC CHẮN OHKO`, `2HKO`, `3HKO`), hỗ trợ cả **`+mega`**, **`+zmove`**, **`+tera`**.
+   - Tính ước lượng **`% HP`** gây ra và sát thương nhận vào (`CHẮC CHẮN OHKO`, `2HKO`, `3HKO`), hỗ trợ **`+mega`**, **`+zmove`**, **`+tera`** (gắn nhãn rõ `[TERA: <TYPE>]`), **Trick Room** / **Tailwind**, và xử lý an toàn lượt `Move('recharge')`.
+   - Chấm điểm đổi người có tính **sát thương Entry Hazards** (Stealth Rock / Spikes / Toxic Spikes / Sticky Web, tôn trọng Heavy-Duty Boots / Magic Guard) và tốc độ khi vào sân; nới điều kiện đổi khẩn cấp (`switch_urgent`) khi bị khắc hệ nặng hoặc địch vừa counter-switch.
    - **Dự báo 2 lượt (Cách B2)**: Kiểm tra con dự bị đã lộ của địch có thể vào đỡ đòn top 1 để đe doạ ngược không, và tính thắng/thua kèo 2HKO theo tốc độ.
-   - **Ẩn luôn các chiêu chắc chắn vô hiệu (0%)** (miễn nhiễm hệ/Ability/Item, chiêu trạng thái vô tác dụng, bẫy/màn chắn đã bật sẵn...) khỏi `LEGAL_ACTIONS` để AI không bao giờ đánh hụt ngớ ngẩn.
-   - Bảo vệ **`win_con`** trong kế hoạch đội hình (trừ điểm đổi `win_con` ra chịu đòn nặng), chống lặp `switch:` 2 lượt liền, và tự quyết định lượt nào cần suy luận sâu (`should_think`).
-2. **Tầng 2 — Agent Loop Cách A (`team_plan` ghim suốt trận) + Long-term Memory có cấu trúc (`src/agent.py`, `src/knowledge.py`)**:
+   - **Ẩn luôn các chiêu chắc chắn vô hiệu (0%)** (miễn nhiễm hệ/Ability/Item, `leechseed`/`substitute`/`taunt`/`encore`/`yawn`/status vô tác dụng, bẫy/màn chắn đã bật sẵn...) khỏi `LEGAL_ACTIONS` và xuất `recommended_action` (lựa chọn #1 Tầng 1) để fallback thông minh khi LLM lỗi.
+   - **Ghi log thất bại thực tế**: Trích các sự kiện `|-fail|`, `|-immune|`, `|-miss|`, `|cant|` cùng hiệu ứng đang dính (`[Leech Seed]`, `[Substitute]`, `[Taunt]`, `[Yawn]`) vào nhật ký và observation.
+2. **Tầng 2 — Agent Loop Cách A (`team_plan` ghim suốt trận) + Validation & Retry (`src/agent.py`, `src/knowledge.py`)**:
    - **Lượt 1 & lúc Re-plan**: Python gắn sẵn vai trò 6 Pokémon đội ta đối chiếu team địch (`PHÂN TÍCH VAI TRÒ ĐỘI TA`), lấy bài học nhãn `team_plan` và **1 dòng `HỒ SƠ KIỂU TEAM ĐỊCH`** (từ `team_profiles`) để AI chốt **`team_plan`** (`win_con`, `pivot_support`, `sack`, `strategy`).
    - **Các lượt sau**: `team_plan` bị **khóa mặc định**, chỉ mở khóa Re-plan khi có biến cố lớn (Win-Con gãy/dưới 20% HP, địch lộ con khắc chế Win-Con, hoặc vào Endgame).
-   - **Prompt gọn nhẹ**: bỏ `current_subgoal` và `"lesson"` từng lượt, `session_turns[-2:]` chỉ lưu hành động & lời bình, `SỔ TRINH SÁT ĐỊCH` nén con đã ngất thành `[NGẤT]`, bài học trong KB được lọc theo nhãn tình huống (`team_plan`, `hazard`, `setup`, `choice`, `stall`, `endgame`) và chặn tên loài Pokémon riêng lẻ.
-   - **Tốc độ & An toàn**: Lượt thường trả lời nhanh (~2–3s) bằng **Fast Mode**; lượt bước ngoặt dùng **Fast Structured JSON CoT** (~4–7s, viết ngắn 1–2 câu vào `"analysis"` trước `"action"`), luôn ép khớp 100% với `LEGAL_ACTIONS`.
-3. **Luồng hình ảnh 30fps (`src/renderer.py` + `src/preview.py` / `src/streamer.py`)**:
-   - Chạy song song không chờ AI: ghép màn hình trận đấu, thanh trạng thái, suy nghĩ AI và đẩy ra `http://localhost:8080` hoặc YouTube RTMP.
+   - **Validation & Retry tối đa 2 lần**: Kiểm tra `action` (tự chuẩn hóa prefix `move:`/`switch:`), `thought` tiếng Việt (cấm rỗng, `<5` ký tự, chữ Hán), và `team_plan` khi cần Re-plan; nếu lỗi tự feedback để LLM sửa tối đa 2 lần (`retry_count`, `validation_errors` ghi vào trace). Nếu vẫn thất bại mới fallback về `recommended_action` Tầng 1.
+   - **Prompt & KB**: Xuất `"action"` trước `"thought"` để tránh cắt cụt JSON; Reflection tách riêng logic Thắng vs Thua; tự promote `pending_lessons` lặp `>= 3` lần thua.
+3. **Luồng hình ảnh & Web Preview đồng bộ (`src/renderer.py`, `src/preview.py`, `src/preview_ui/`)**:
+   - Giao diện 16:9 tại `http://localhost:8080`: bên trái (`78%`) nhúng sân đấu Pokémon Showdown full màn hình (đã ẩn `.battle-log`), bên phải (`22%`) là VTuber **Aria** (7 biểu cảm: `idle`, `thinking`, `hype`, `panic`, `smug`, `salty`, `ko`) và bóng thoại highlight từ khóa.
+   - Đồng bộ hai chiều `viewer_battle_id`/`viewer_ended`/`viewer_busy` giữa `showdown_stage.html` và backend để không cắt ngang hoạt ảnh trận trước, hiện bảng Kết Thúc đúng lúc và giữ nhịp đọc phụ đề vừa phải.
 
 > Muốn xem chi tiết từng luồng (Turn Lifecycle, Battle & Self-Learning, Colab Cache, DoD Eval), xem thêm tại **[docs/architecture/workflows.md](docs/architecture/workflows.md)**.
 
@@ -63,9 +65,10 @@ Dùng để kiểm tra giao diện VTuber Studio và luồng render video:
 
 #### Bước 1 — Bật Server AI trên Google Colab
 1. Mở [colab_ai_server.ipynb](colab_ai_server.ipynb) trên Google Colab (khuyên dùng GPU **L4 24GB** để chạy `Qwen/Qwen3.5-9B` FP8; nếu dùng **T4 16GB** notebook tự lùi về `Qwen/Qwen3.5-4B`).
-2. Chạy **Cell 1** (cài dependencies & `git pull` bản mới nhất).
+2. Chạy **Cell 1** (cài dependencies nhanh qua `uv` + `hf_transfer` & `git pull`, tự bỏ qua nếu đã cài sẵn).
 3. Chạy **Cell 2**:
-   - Lần đầu sẽ tự mount Google Drive và lưu trọng số model vào `/content/drive/MyDrive/ai-live-models` để lần sau khởi động nhanh hơn.
+   - Mặc định dùng **`MODEL_SOURCE = 'hf_fast'`** (tải thẳng từ HuggingFace về SSD `/content/models` với `hf_transfer`, không cần chờ mount/copy Google Drive); hỗ trợ chuyển sang `'drive_copy'` (copy 4 luồng + backup nền) hoặc `'drive_direct'`.
+   - Bật sẵn **`TEXT_ONLY_MODE = True`** và **`VLLM_STARTUP_MODE = 'fast'`** (`--enforce-eager`) giúp khởi chạy song song vLLM (`8001`), FastAPI (`8000`) và Cloudflare Tunnel nhanh nhất.
    - Toàn bộ log chi tiết được ghi vào `/content/logs/` (`vllm.log`, `fastapi.log`, `tunnel.log`).
    - Chờ đến khi thấy dòng **`PUBLIC URL: https://xxxx.trycloudflare.com`** rồi copy link đó.
 
@@ -103,9 +106,9 @@ Dùng để đo tỷ lệ thắng, độ trễ, tỷ lệ fallback và vệ sinh
    ```powershell
    .venv\Scripts\python scripts\eval_battles.py --game showdown --opponent heuristic --battles 2 --reset-kb --colab-url https://<link-colab> --trace saves\verify_trace.jsonl --verify
    ```
-2. **Chạy Eval 20 trận**:
+2. **Chạy Eval 20 trận (hỗ trợ đa luồng `-j` / `--concurrency`)**:
    ```powershell
-   .venv\Scripts\python scripts\eval_battles.py --game showdown --opponent heuristic --battles 20 --reset-kb --colab-url https://<link-colab> --trace saves\eval_20.jsonl --verify
+   .venv\Scripts\python scripts\eval_battles.py --game showdown --opponent heuristic --battles 20 -j 3 --reset-kb --colab-url https://<link-colab> --trace saves\eval_20.jsonl --verify
    ```
 3. **Các tuỳ chọn chế độ suy nghĩ (dùng được cho cả `src.main` và `eval_battles.py`):**
    - *Mặc định*: **Adaptive Thinking** bằng Structured JSON CoT (~3,6s/lượt TB).

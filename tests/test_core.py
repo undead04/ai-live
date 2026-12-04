@@ -10,10 +10,10 @@ import tempfile
 # Ensure repo root is importable when running `python tests/test_core.py`
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.agent import DEFAULT_SYSTEM_PROMPT, GameAgent, _is_type_chart_claim, _match_legal_action
+from src.agent import DEFAULT_SYSTEM_PROMPT, GameAgent, _match_legal_action
 from src.config import StreamConfig
 from src.game import DummyBattleGame
-from src.knowledge import SelfLearningKnowledgeBase
+from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, LLMResult, MockLLMClient, parse_json_loose
 from src.persona import ARIA_PERSONA
 from src.preview import LivePreviewServer, infer_vtuber_mood, resolve_mood_fallback
@@ -39,44 +39,17 @@ class _GarbageLLMClient(BaseLLMClient):
 
 def test_knowledge_base() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "kb_test.db")
-        kb = SelfLearningKnowledgeBase(db_path)
+        db_path = os.path.join(tmpdir, "stats_test.db")
+        store = BattleStatsStore(db_path)
         try:
-            assert kb.count() == 0
-            inserted = kb.record_lesson(
-                topic="battle",
-                situation="Pikachu vs Charizard",
-                content="Ưu tiên dùng Thunderbolt khi đối đầu hệ Nước hoặc Bay.",
-                outcome="reflection",
-                step=1,
-            )
-            assert inserted is True
-            assert kb.count() == 1
-
-            # Similar lesson in same topic should deduplicate and reinforce instead of adding a new row
-            dup = kb.record_lesson(
-                topic="battle",
-                situation="Pikachu vs Gyarados",
-                content="Ưu tiên dùng Thunderbolt khi gặp hệ Nước hoặc Bay.",
-                outcome="reflection",
-                step=2,
-            )
-            assert dup is False
-            assert kb.count() == 1
-
-            kb.add_fact("type_chart", "Hệ Điện đánh siêu hiệu quả lên hệ Nước và hệ Bay.")
-            assert kb.count() == 2
-
-            recalled = kb.retrieve("battle", "Charizard Thunderbolt", limit=4)
-            assert len(recalled) >= 1
-            assert any("Thunderbolt" in item for item in recalled)
-
-            # Decay score below threshold deletes the rule
-            row_id = kb._conn.execute("SELECT id FROM rules WHERE kind = 'lesson' LIMIT 1").fetchone()[0]
-            kb.adjust_score(row_id, -10.0)
-            assert kb.count() == 1
+            assert store.count() == 0
+            store.record_battle("battle", won=True, summary="Thắng trận 1", step=10)
+            store.record_battle("battle", won=False, summary="Thua trận 2", step=20)
+            assert store.count() == 2
+            st = store.get_battle_stats("battle")
+            assert st["total"] == 2 and st["wins"] == 1 and st["losses"] == 1 and st["win_rate"] == 0.5
         finally:
-            kb.close()
+            store.close()
     print("[OK] test_knowledge_base")
 
 
@@ -99,9 +72,9 @@ def test_parse_json_loose() -> None:
 
 def test_agent_and_dummy_battle_loop() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
-        kb = SelfLearningKnowledgeBase(os.path.join(tmpdir, "loop.db"))
+        kb = BattleStatsStore(os.path.join(tmpdir, "loop.db"))
         try:
-            agent = GameAgent(llm=MockLLMClient(), knowledge_base=kb)
+            agent = GameAgent(llm=MockLLMClient(), stats_store=kb)
             game = DummyBattleGame()
             resets = 0
             for _ in range(30):
@@ -124,7 +97,7 @@ def test_agent_and_dummy_battle_loop() -> None:
 
 
 def test_agent_fallback_on_garbage() -> None:
-    agent = GameAgent(llm=_GarbageLLMClient(), knowledge_base=None)
+    agent = GameAgent(llm=_GarbageLLMClient(), stats_store=None)
     legal = ["move:Thunderbolt", "move:Protect"]
     decision = agent.decide("Pikachu HP 100 vs Dragonite HP 100", legal)
     assert decision.action == legal[0]
@@ -186,13 +159,15 @@ def test_aria_persona_and_7_moods() -> None:
     # Non-false-positive substring check ("Flash Cannon" must not trigger "non" -> smug)
     assert infer_vtuber_mood("PLAYING", "ĐỊCH: Magnezone dùng Flash Cannon", "Giữ nhịp ổn áp.") == "idle"
 
-    # Anti-repetition turn hint appears only when session_turns is non-empty
-    ag = GameAgent(llm=MockLLMClient(), knowledge_base=None)
-    msgs_t1 = ag._build_messages("TA: Pikachu HP 100%", ["move:Thunderbolt"], [], None)
+    # Stream 1 _build_messages stays KV-cache clean (no Lưu ý thoại / sliding turns)
+    ag = GameAgent(llm=MockLLMClient(), stats_store=None)
+    msgs_t1 = ag._build_messages("TA: Pikachu HP 100%", ["move:Thunderbolt"], None)
+    assert len(msgs_t1) == 2
     assert "Lưu ý thoại:" not in msgs_t1[-1]["content"]
-    ag.memory.session_turns.append({"user": "Lượt 1", "assistant": '{"action": "move:Thunderbolt", "thought": "Mở màn nhẹ"}'})
-    msgs_t2 = ag._build_messages("TA: Pikachu HP 80%", ["move:Thunderbolt"], [], None)
-    assert "Lưu ý thoại:" in msgs_t2[-1]["content"]
+    ag.memory.session_turns.append({"user": "Lượt 1", "assistant": '{"action": "move:Thunderbolt", "reason": "Mở màn nhẹ"}'})
+    msgs_t2 = ag._build_messages("TA: Pikachu HP 80%", ["move:Thunderbolt"], None)
+    assert len(msgs_t2) == 2
+    assert "Lưu ý thoại:" not in msgs_t2[-1]["content"]
 
     # Safe sprite fallback when only core 4 PNGs exist vs all 7 PNGs
     core_only = {"idle", "thinking", "hype", "panic"}
@@ -220,7 +195,7 @@ def test_aria_persona_and_7_moods() -> None:
 def test_stream_naming_and_layout_polish() -> None:
     orig_delay = os.environ.pop("POST_BATTLE_DELAY_SEC", None)
     try:
-        assert StreamConfig().post_battle_delay_sec == 6.0
+        assert StreamConfig().post_battle_delay_sec == 4.0
         os.environ["POST_BATTLE_DELAY_SEC"] = "0"
         assert StreamConfig().post_battle_delay_sec == 0.0
     finally:
@@ -243,8 +218,8 @@ def test_stream_naming_and_layout_polish() -> None:
     assert "arena-pane" in stage_html
     assert "atQueueEnd" in stage_html
     assert "pendingSince" in stage_html
-    assert "battle-result-overlay" in stage_html
-    assert "result-bar-fill" in stage_html
+    assert "battle-result-overlay" not in stage_html
+    assert "result-bar-fill" not in stage_html
     assert "display: none !important;" in stage_html
     assert "flex: 1 1 100%;" in stage_html
     assert "width: 100%;" in stage_html
@@ -262,7 +237,7 @@ def test_concurrent_trace_and_kb_safety() -> None:
         trace_path = os.path.join(tmpdir, "concurrent_trace.jsonl")
         db_path = os.path.join(tmpdir, "concurrent_kb.db")
         tracer = AgentTraceLogger(trace_path, mode="w")
-        kb = SelfLearningKnowledgeBase(db_path)
+        kb = BattleStatsStore(db_path)
         try:
             def _worker(wid: int) -> None:
                 ep = f"w{wid}-battle-1"
@@ -275,11 +250,9 @@ def test_concurrent_trace_and_kb_safety() -> None:
                             "action": "move:Thunderbolt",
                             "used_fallback": False,
                             "used_thinking": False,
-                            "retrieved_rules": [],
                             "model": "mock-llm",
                             "thought": f"Worker {wid} turn {turn_idx}",
                             "subgoal": "",
-                            "lesson": "",
                             "raw": "{}",
                         },
                     )()
@@ -292,18 +265,7 @@ def test_concurrent_trace_and_kb_safety() -> None:
                         latency_ms=10.0,
                         battle_idx=wid,
                     )
-                    kb.record_lesson(
-                        topic="battle",
-                        situation=f"Worker {wid} turn {turn_idx}",
-                        content=f"Bài học tổng quát từ luồng {wid} bước {turn_idx} về ưu tiên tốc độ.",
-                        outcome="reflection",
-                        step=turn_idx,
-                        tag="general",
-                    )
-                    kb.retrieve_with_ids("battle", "tốc độ", limit=2, tags=["general"])
                 kb.record_battle("battle", won=(wid % 2 == 0), summary=f"W{wid}", step=5)
-                kb.record_team_profile("balanced", won=(wid % 2 == 0), opp_turns=5, opp_switches=1)
-                kb.format_team_profile("balanced")
                 tracer.log_battle_end(
                     episode_id=ep,
                     won=(wid % 2 == 0),
@@ -312,8 +274,6 @@ def test_concurrent_trace_and_kb_safety() -> None:
                     fallbacks=0,
                     has_scouting=False,
                     battle_log="T1: OK",
-                    rules_lessons=1,
-                    pending_lessons=0,
                     duration_sec=0.1,
                     battle_idx=wid,
                 )
@@ -480,41 +440,6 @@ def test_agent_parser_reflection_kb_and_forced_switch() -> None:
     assert _match_legal_action("corviknight", legal) == "switch:Corviknight"
     assert _match_legal_action("move:nonexistent", legal) is None
 
-    # Type-chart vs real mechanism lesson filter
-    assert _is_type_chart_claim("Ground type là vũ khí hủy diệt với Water type!") is True
-    assert _is_type_chart_claim("Trước Water có Water Absorb không nên spam đòn Water.") is False
-    assert _is_type_chart_claim("Đội có Heavy-Duty Boots miễn sát thương Stealth Rock khi vào sân.") is False
-
-    # Win vs Loss separated reflection prompts
-    seen_prompts = []
-
-    class _ReflectSpyLLM(BaseLLMClient):
-        model_id = "reflect-spy"
-
-        def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
-            seen_prompts.append(messages[0]["content"])
-            return LLMResult(text='{"lessons": []}', model=self.model_id)
-
-    ag = GameAgent(llm=_ReflectSpyLLM())
-    ag._reflect_on_battle_tagged("Thắng sau 10 lượt", won=True, battle_log="T1: Đánh tốt")
-    ag._reflect_on_battle_tagged("Thua sau 12 lượt", won=False, battle_log="T1: Bỏ bẫy")
-    assert "TUYỆT ĐỐI KHÔNG bịa chuyện đội hình sụp đổ" in seen_prompts[0]
-    assert "sai lầm chí mạng CÓ THẬT" in seen_prompts[1]
-
-    # Recurring pending lesson promotion at losses >= 3
-    with tempfile.TemporaryDirectory() as tmpdir:
-        kb = SelfLearningKnowledgeBase(os.path.join(tmpdir, "rec_pending.db"))
-        try:
-            msg = "Luôn phá Stealth Rock bằng Rapid Spin trước khi tung chủ lực vào."
-            kb.record_pending_lesson("battle", "s1", msg, tag="hazard")
-            assert kb.count_pending("battle") == 1 and kb.count() == 0
-            kb.record_pending_lesson("battle", "s2", msg, tag="hazard")
-            assert kb.count_pending("battle") == 1 and kb.count() == 0
-            kb.record_pending_lesson("battle", "s3", msg, tag="hazard")
-            assert kb.count_pending("battle") == 0 and kb.count() == 1
-        finally:
-            kb.close()
-
     # Forced switch in ShowdownGame.step() must clear voluntary switch tracking
     import threading
     sg = object.__new__(ShowdownGame)
@@ -539,6 +464,217 @@ def test_agent_parser_reflection_kb_and_forced_switch() -> None:
     print("[OK] test_agent_parser_reflection_kb_and_forced_switch")
 
 
+def test_split_prompts_kv_cache_and_commentary() -> None:
+    import json
+    from src.persona import (
+        ARIA_PERSONA,
+        BATTLE_SYSTEM_PROMPT,
+        COMMENTARY_SYSTEM_PROMPT,
+        build_battle_system_prompt,
+        build_commentary_system_prompt,
+    )
+    from src.agent import DEFAULT_SYSTEM_PROMPT, VALID_COMMENTARY_MOODS
+    from src.llm import LLMResult
+
+    # 1. Split system prompts have clean separation of concerns + DEFAULT_SYSTEM_PROMPT intact
+    b_prompt = build_battle_system_prompt()
+    c_prompt = build_commentary_system_prompt(ARIA_PERSONA)
+    assert b_prompt == BATTLE_SYSTEM_PROMPT
+    assert c_prompt == COMMENTARY_SYSTEM_PROMPT
+    assert "Tầng 1" in b_prompt and "LEGAL_ACTIONS" in b_prompt and '"reason"' in b_prompt
+    assert "cả nhà" not in b_prompt and "Aria" not in b_prompt and "VALID MOODS" not in b_prompt
+    assert "VALID MOODS" in c_prompt and '"subtitle_vi"' in c_prompt
+    assert "VÍ DỤ CÂU THOẠI MẪU" not in c_prompt and "FEW-SHOT" not in c_prompt
+    assert "LEGAL_ACTIONS" not in c_prompt and "SỔ TAY CHIẾN THUẬT" not in c_prompt
+    assert "cả nhà" in DEFAULT_SYSTEM_PROMPT and "LEGAL_ACTIONS" in DEFAULT_SYSTEM_PROMPT
+
+    # 2. KV-cache message ordering, clean prompt (no RAG), and retry prefix preservation
+    class _SplitSpyLLM:
+        model_id = "spy-qwen"
+
+        def __init__(self) -> None:
+            self.calls: list[list[dict]] = []
+            self.fail_first_turn2 = False
+
+        def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+            self.calls.append(messages)
+            sys_msg = messages[0]["content"]
+            if "LEGAL_ACTIONS:" in messages[-1]["content"]:
+                if self.fail_first_turn2 and len(messages) == 2:
+                    self.fail_first_turn2 = False
+                    return LLMResult(text="not-json", model=self.model_id, used_thinking=False)
+                payload = {
+                    "action": "move:scald",
+                    "reason": "Dùng Scald ép sát thương và cầu burn đối thủ.",
+                    "team_plan": {
+                        "win_con": ["slowbro"],
+                        "pivot_support": ["corviknight"],
+                        "sack": ["pikachu"],
+                        "strategy": "Giữ Slowbro quét late game.",
+                    },
+                }
+                return LLMResult(text=json.dumps(payload, ensure_ascii=False), model=self.model_id)
+            assert sys_msg == COMMENTARY_SYSTEM_PROMPT
+            return LLMResult(
+                text=json.dumps(
+                    {
+                        "thought": "Locking in Scald for big pressure, chat!",
+                        "subtitle_vi": "Pha này tung Scald áp lực quá đẹp luôn cả nhà ơi!",
+                        "mood": "hype",
+                    },
+                    ensure_ascii=False,
+                ),
+                model=self.model_id,
+            )
+
+    spy = _SplitSpyLLM()
+    agent = GameAgent(llm=spy)
+    assert agent.system_prompt == BATTLE_SYSTEM_PROMPT
+    assert agent.commentary_system_prompt == COMMENTARY_SYSTEM_PROMPT
+
+    d1 = agent.decide("TA: Slowbro 100% | ĐỊCH: Heatran 100%", ["move:scald", "switch:corviknight"])
+    assert d1.action == "move:scald"
+    assert d1.reason == "Dùng Scald ép sát thương và cầu burn đối thủ."
+    assert d1.thought == d1.reason
+
+    spy.fail_first_turn2 = True
+    d2 = agent.decide("TA: Slowbro 80% | ĐỊCH: Heatran 45%", ["move:scald", "switch:corviknight"])
+    assert d2.retry_count == 1
+    assert d2.action == "move:scald"
+
+    # Attempt 0 and attempt 1 of turn 2 share exact same attempt-0 messages prefix
+    turn2_att0 = spy.calls[1]
+    turn2_att1 = spy.calls[2]
+    assert len(turn2_att0) == 2
+    assert len(turn2_att1) == 4
+    assert turn2_att1[:2] == turn2_att0
+
+    # Prompt layout checks: Static -> Episode-stable -> Dynamic ordering without RAG clutter
+    u2 = turn2_att0[1]["content"]
+    assert "KINH NGHIỆM ĐÃ HỌC:" not in u2
+    assert (
+        u2.index("Mục tiêu chính:")
+        < u2.index("KẾ HOẠCH ĐỘI HÌNH")
+        < u2.index("Nước đi gần đây:")
+        < u2.index("Trạng thái hiện tại:")
+        < u2.index("LEGAL_ACTIONS:")
+    )
+
+    # 3. MockLLMClient handles both Stream 1 (reason) and Stream 2 (commentate)
+    mock_llm = MockLLMClient()
+    mock_agent = GameAgent(llm=mock_llm)
+    md = mock_agent.decide("Obs mock", ["move:tackle"])
+    assert md.action == "move:tackle" and len(md.reason) >= 5
+    mc = mock_agent.commentate(action=md.action, reason=md.reason, turn_events="Tackle hit!", battle_snapshot="HP 100%")
+    assert len(mc.thought) >= 5 and mc.mood in VALID_COMMENTARY_MOODS and not mc.used_fallback
+
+    # 4. commentate() append-only block caching & compaction at >=10 turns + start_episode reset
+    spy.calls.clear()
+    for i in range(11):
+        res = agent.commentate(action="move:scald", reason="Ép máu", turn_events=f"Turn {i+1}", battle_snapshot="Slowbro 80%")
+        assert res.mood == "hype" and not res.used_fallback
+        assert "Scald" in res.subtitle_vi
+    # Call #1 (index 0) has 2 msgs, Call #2 (index 1) extends Call #1 prefix, Call #11 (index 10) compacts to last 2 -> 6 msgs
+    assert len(spy.calls[0]) == 2
+    assert len(spy.calls[1]) == 4
+    assert spy.calls[1][:-1] == spy.calls[0] + [{"role": "assistant", "content": spy.calls[1][-2]["content"]}]
+    assert len(spy.calls[10]) == 6  # 1 system + 2 kept turns * 2 + 1 new user
+    agent.start_episode("new-ep")
+    assert len(agent._commentary_turns) == 0
+
+    # 5. commentate() never raises even on LLM exception/garbage output
+    class _BrokenLLM:
+        model_id = "broken"
+
+        def chat(self, *args, **kwargs):
+            raise RuntimeError("timeout")
+
+    broken_agent = GameAgent(llm=_BrokenLLM())
+    fb_c = broken_agent.commentate(action="move:scald", reason="Test")
+    assert fb_c.used_fallback and len(fb_c.thought) >= 5 and fb_c.mood in VALID_COMMENTARY_MOODS
+    print("[OK] test_split_prompts_kv_cache_and_commentary")
+
+
+def test_web_capture_and_async_commentary_safety() -> None:
+    import os
+    import threading
+    from src.config import StreamConfig
+    from src.preview import LivePreviewServer
+    from src.web_capture import BrowserPreviewCapture, find_chromium_browser
+
+    cfg = StreamConfig()
+    assert isinstance(cfg.capture_web_preview, bool)
+    if "CAPTURE_WEB_PREVIEW" not in os.environ:
+        assert cfg.capture_web_preview is True
+    if "THINK_INTERVAL_SEC" not in os.environ:
+        assert cfg.think_interval_sec == 0.4
+
+    # Thread safety of GameAgent.commentate() under concurrent calls + episode reset
+    agent = GameAgent(llm=MockLLMClient())
+    agent.start_episode("concurrent-ep")
+    errors: list[Exception] = []
+
+    def _worker() -> None:
+        try:
+            for i in range(6):
+                res = agent.commentate(
+                    action="move:thunderbolt",
+                    reason="Ép máu nhanh",
+                    turn_events=f"Turn {i}",
+                    battle_snapshot="Pikachu 90%",
+                )
+                assert len(res.thought) >= 5
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert not errors, f"Concurrent commentate failed: {errors}"
+    agent.start_episode("clean-ep")
+    assert len(agent._commentary_turns) == 0
+
+    browser_exe = find_chromium_browser()
+    if browser_exe:
+        preview = LivePreviewServer(1280, 720, port=18925)
+        preview.start()
+        cap = BrowserPreviewCapture("http://127.0.0.1:18925/", width=1280, height=720, browser_path=browser_exe)
+        profile_dir = ""
+        try:
+            started = cap.start(timeout_sec=15.0)
+            profile_dir = cap._profile_dir or ""
+            assert started, "BrowserPreviewCapture failed to capture initial CDP frame"
+            rgb = cap.get_latest_rgb()
+            assert rgb is not None and len(rgb) == 1280 * 720 * 3
+            assert cap.frame_count >= 1
+        finally:
+            cap.stop()
+            preview.stop()
+        if profile_dir:
+            assert not os.path.exists(profile_dir)
+    print("[OK] test_web_capture_and_async_commentary_safety")
+
+
+def test_subtitle_exporter_srt() -> None:
+    from src.subtitles import SubtitleExporter, format_srt_time
+
+    assert format_srt_time(0.0) == "00:00:00,000"
+    assert format_srt_time(65.25) == "00:01:05,250"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        srt_path = os.path.join(tmpdir, "sub.vi.srt")
+        exp = SubtitleExporter(srt_path, start_monotonic=100.0)
+        exp.add_cue("Lên sóng rồi đây cả nhà ơi!", at_sec=0.5, duration_sec=4.0)
+        exp.add_cue("Chốt hạ đòn khắc hệ cực cháy!", at_sec=2.0, duration_sec=3.0)
+        exp.close()
+        raw = Path(srt_path).read_text(encoding="utf-8")
+        assert "1\n00:00:00,500 --> 00:00:01,950\nLên sóng rồi đây cả nhà ơi!" in raw
+        assert "2\n00:00:02,000 --> 00:00:05,000\nChốt hạ đòn khắc hệ cực cháy!" in raw
+    print("[OK] test_subtitle_exporter_srt")
+
+
 if __name__ == "__main__":
     test_knowledge_base()
     test_parse_json_loose()
@@ -552,4 +688,7 @@ if __name__ == "__main__":
     test_viewer_sync_and_stage_html()
     test_showdown_stale_battle_guards()
     test_agent_parser_reflection_kb_and_forced_switch()
+    test_split_prompts_kv_cache_and_commentary()
+    test_web_capture_and_async_commentary_safety()
+    test_subtitle_exporter_srt()
     print("ALL CORE TESTS PASSED!")

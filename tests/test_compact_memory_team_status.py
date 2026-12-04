@@ -55,9 +55,9 @@ def test_compact_short_term_memory_drops_subgoal_and_obs_copy() -> None:
     assert "Mục tiêu trước mắt:" not in prompt_t2
     assert "Mục tiêu cũ không nên vào prompt" not in prompt_t2
 
-    # Turn 1 message in history uses compact user text
-    hist_user = llm.messages_log[1][-3]["content"]
-    assert hist_user == "Lượt 1: chọn move:earthquake"
+    # KV-cache single user turn layout keeps compact [system, user] + action trail
+    assert len(llm.messages_log[1]) == 2
+    assert "Nước đi gần đây: move:earthquake" in prompt_t2
     print("[OK] test_compact_short_term_memory_drops_subgoal_and_obs_copy")
 
 
@@ -151,8 +151,130 @@ def test_own_team_reserve_status_with_item_ability_status_and_fainted() -> None:
     print("[OK] test_own_team_reserve_status_with_item_ability_status_and_fainted")
 
 
+def test_group_a_observation_strategic_context() -> None:
+    from poke_env.battle.field import Field
+    from poke_env.battle.side_condition import SideCondition
+    from poke_env.battle.weather import Weather
+
+    sg = object.__new__(ShowdownGame)
+    sg.battle_format = "gen9randombattle"
+    sg._last_chosen_action = ""
+    sg._battle_log = []
+    sg._last_events = []
+    sg._lock = DummyBattleGame()._lock
+
+    me = Pokemon(gen=9, species="garchomp")
+    me.set_hp("100/100")
+    me.item = "choiceband"
+    eq = Move("earthquake", gen=9)
+    me._moves["earthquake"] = eq
+
+    # Bench with utility tags: Phá bẫy (rapidspin), Hồi máu (recover), Ưu tiên (bulletpunch)
+    excadrill = Pokemon(gen=9, species="excadrill")
+    excadrill.set_hp("90/100")
+    excadrill._moves["rapidspin"] = Move("rapidspin", gen=9)
+    excadrill._moves["ironhead"] = Move("ironhead", gen=9)
+
+    scizor = Pokemon(gen=9, species="scizor")
+    scizor.set_hp("80/100")
+    scizor._moves["bulletpunch"] = Move("bulletpunch", gen=9)
+    scizor._moves["roost"] = Move("roost", gen=9)
+
+    p4 = Pokemon(gen=9, species="pikachu")
+    p4.set_hp("100/100")
+    p5 = Pokemon(gen=9, species="blissey")
+    p5.set_hp("100/100")
+    p6 = Pokemon(gen=9, species="corviknight")
+    p6.set_hp("100/100")
+
+    opp = Pokemon(gen=9, species="hydreigon")
+    opp.set_hp("80/100")
+    opp.item = "choicescarf"
+    dp = Move("darkpulse", gen=9)
+    dp._current_pp = 22
+    dp._is_last_used = True
+    opp._moves["darkpulse"] = dp
+
+    opp_fainted = Pokemon(gen=9, species="tyranitar")
+    opp_fainted.set_hp("0 fnt")
+
+    battle = SimpleNamespace(
+        turn=4,
+        opponent_username="OppBot",
+        active_pokemon=me,
+        opponent_active_pokemon=opp,
+        team={
+            "garchomp": me,
+            "excadrill": excadrill,
+            "scizor": scizor,
+            "pikachu": p4,
+            "blissey": p5,
+            "corviknight": p6,
+        },
+        opponent_team={"hydreigon": opp, "tyranitar": opp_fainted},
+        weather={Weather.SUNNYDAY: 3},
+        fields={Field.TRICK_ROOM: 2},
+        side_conditions={SideCondition.SPIKES: 2, SideCondition.REFLECT: 2},
+        opponent_side_conditions={SideCondition.TOXIC_SPIKES: 1},
+        can_mega_evolve=False,
+        can_z_move=False,
+        can_tera=True,
+        opponent_used_tera=False,
+        force_switch=True,
+        trapped=False,
+    )
+    lmap = _build_label_map([SingleBattleOrder(excadrill), SingleBattleOrder(scizor)])
+    obs_text = sg._format_battle(battle, lmap)
+
+    assert "[BẮT BUỘC ĐỔI SAU KHI NGẤT]" in obs_text
+    assert "Vừa dùng: darkpulse [KHÓA CHOICE!]" in obs_text
+    assert "darkpulse (22/24)" in obs_text
+    assert "Tiện ích: Phá bẫy" in obs_text
+    assert "Tiện ích: Hồi máu/Ưu tiên" in obs_text
+    assert "SỔ TRINH SÁT ĐỊCH: (địch còn 5/6 sống, 4 chưa lộ)" in obs_text
+    assert "SPIKES x2" in obs_text
+    assert "TOXIC_SPIKES x1" in obs_text
+    assert "REFLECT (~3 lượt)" in obs_text
+    assert "TRICK_ROOM (~3 lượt)" in obs_text
+    assert "SUNNYDAY (~4 lượt)" in obs_text
+    assert "Địch Tera: CHƯA DÙNG (còn bài tẩy)" in obs_text
+
+    from poke_env.battle.pokemon_type import PokemonType
+    from src.showdown_game import _extract_protocol_failure_events
+    from src.tactical_engine import classify_own_team_roles
+
+    excadrill._terastallized_type = PokemonType.WATER
+    scizor._terastallized_type = PokemonType.FIRE
+    obs_text_tera = sg._format_battle(battle, lmap)
+    assert "Tera: WATER" in obs_text_tera
+    assert "Tera: FIRE" in obs_text_tera
+
+    role_txt = classify_own_team_roles(battle)
+    assert "Tera:WATER" in role_txt
+    assert "Chiêu:" in role_txt and "rapidspin" in role_txt
+
+    opp_evs, _ = _extract_protocol_failure_events(
+        [["", "move", "p2a: Hydreigon", "Dark Pulse", "p1a: Garchomp"]],
+        0,
+        player_role="p1",
+    )
+    assert opp_evs == ["Hydreigon địch dùng Dark Pulse."]
+
+    # Now mark opponent terastallized + trapped state
+    opp.terastallize("STEEL")
+    battle.force_switch = False
+    battle.trapped = True
+    battle.opponent_used_tera = True
+    obs_text2 = sg._format_battle(battle, _build_label_map([SingleBattleOrder(eq)]))
+    assert "[BỊ KHÓA SÂN - KHÔNG THỂ ĐỔI]" in obs_text2
+    assert "[ĐÃ TERA]" in obs_text2
+    assert "Địch Tera: ĐÃ DÙNG" in obs_text2
+    print("[OK] test_group_a_observation_strategic_context")
+
+
 if __name__ == "__main__":
     test_compact_short_term_memory_drops_subgoal_and_obs_copy()
     test_compact_scouting_sheet_fainted_and_dedup()
     test_own_team_reserve_status_with_item_ability_status_and_fainted()
+    test_group_a_observation_strategic_context()
     print("ALL COMPACT MEMORY & TEAM STATUS TESTS PASSED!")

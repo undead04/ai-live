@@ -1,6 +1,6 @@
 # ADR-004: Dùng SQLite FTS5 nhúng cho Kho tri thức tự học
 
-- **Trạng thái**: Accepted
+- **Trạng thái**: Superseded (thay thế bởi `BattleStatsStore` trong `src/knowledge.py` + `TacticalNeuralPolicy` trong `src/tactical_nn.py`)
 - **Ngày**: 2026-12-01
 - **Phạm vi**: `src/knowledge.py`, `src/agent.py`
 
@@ -16,3 +16,7 @@ Hệ thống cần một kho tri thức dài hạn có khả năng truy xuất n
 ## Hệ quả
 - **Tích cực**: Zero-dependency ngoài stdlib, một file `.db` duy nhất dễ sao lưu/kiểm tra, tốc độ truy xuất dưới 1ms.
 - **Đánh đổi**: Truy xuất dựa trên từ khóa BM25 thay vì ngữ nghĩa embedding; phụ thuộc vào việc đặt từ khóa `topic` và `situation` rõ ràng.
+
+## Cập nhật sau khi đơn giản hóa (2026-12-04)
+- Các bảng `rules`, `rules_fts`, `pending_lessons`, `team_profiles` và quy trình Reflection bằng LLM đã được loại bỏ để tránh nhiễu prompt và trùng lặp vai trò tự học.
+- `src/knowledge.py` hiện chỉ giữ `BattleStatsStore` (bảng `battles` ghi nhận thắng/thua/tỷ lệ thắng), còn phần tự học chiến thuật được chuyển sang **Deep RL Residual Policy-Value** (`src/tactical_nn.py`).

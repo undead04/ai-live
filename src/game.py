@@ -53,6 +53,14 @@ class BaseGame:
         """Optional hook returning live Showdown-compatible battle protocol state for rich web viewers."""
         return None
 
+    def is_session_complete(self) -> bool:
+        """Optional hook returning True when a bounded or errored session should stop cleanly."""
+        return False
+
+    def session_error(self) -> str:
+        """Optional hook returning a human-readable fatal session error, if any."""
+        return ""
+
     def close(self) -> None:
         pass
 

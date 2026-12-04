@@ -74,8 +74,8 @@ Hỗ trợ đa nền tảng (Linux & Windows) qua `_FONT_CANDIDATES` và `_BOLD_
 
 ## 5. Web Broadcast Studio 16:9 & Reactive PNGTuber (`src/preview_ui/`, `assets/vtuber/`)
 
-Phiên bản xem trước HTML/CSS/JS 60fps dành cho quay YouTube và OBS (`?obs=1` hoặc phím `T`):
+Phiên bản xem trước HTML/CSS/JS dành cho quay YouTube và OBS (`?obs=1` hoặc phím `T`):
 - **Bố cục 2 cột (16:9)**:
-  - **Cột trái (`1.92fr` ~66%)**: Khung game `/game.mjpg` viền neon + corner brackets đổi màu theo mood, **Toast Stack** góc trên phải (`🔍 LỘ BÀI ĐỊCH`, `🧠 AI HỌC BÀI MỚI`, `🏆 CHIẾN THẮNG`), và **YouTube Speech Subtitle** ở đáy khung game (gõ chữ 60fps + tô màu từ khóa `x4`/`x2`/`STAB` vàng, `MIỄN NHIỄM`/`Choice Scarf` cyan, `THẮNG`/`KO` emerald).
-  - **Cột phải (`1fr` ~34%)**: **Manga Thought Bubble** (hộp mây tròn + 2 chấm bong bóng chỉ xuống đầu nhân vật, hiện sóng não equalizer & `thinking_cues` khi `THINKING`) nằm phía trên **PNGTuber Stage** không đóng hộp cứng.
-- **Bộ sprite PNGTuber (`assets/vtuber/{idle,thinking,hype,panic}.png`)**: Kích thước `768×768` RGBA nền trong suốt (tách nền qua `scripts/chroma_key_vtuber.py`), tự động đổi biểu cảm qua `infer_vtuber_mood()` kèm hoạt ảnh thở, nhún khi nói (`speaking`), nghiêng suy tư (`thinking`), nhảy ăn mừng (`hype`), và rung hoảng (`panic`). Có sẵn SVG avatar fallback nếu thiếu PNG và **Demo Sandbox Drawer** (phím `D`).
+  - **Cột trái (~78%)**: Nhúng trực tiếp sân đấu Pokémon Showdown (`showdown_stage.html`, ẩn `.battle-log`, hỗ trợ cả `DummyBattleGame` và `ShowdownGame`), **Toast Stack** góc trên phải (`🔍 LỘ BÀI ĐỊCH`, `🏆 CHIẾN THẮNG!`, `💥 THẤT BẠI`), và **YouTube Speech Subtitle** ở đáy khung game (gõ chữ mượt + highlight từ khóa).
+  - **Cột phải (~22%)**: **Manga Thought Bubble** (hộp mây tròn + 2 chấm bong bóng chỉ xuống đầu nhân vật, hiện sóng não equalizer & `thinking_cues` khi `THINKING`) nằm phía trên **PNGTuber Stage** không đóng hộp cứng.
+- **Bộ sprite PNGTuber 7 biểu cảm (`assets/vtuber/{idle,thinking,hype,panic,smug,salty,ko}.png`)**: Kích thước `768×768` RGBA nền trong suốt (tách nền & chuẩn hóa qua [scripts/prepare_vtuber_assets.py](../../scripts/prepare_vtuber_assets.py)), tự động đổi biểu cảm qua `infer_vtuber_mood()` / `commentary.mood` kèm hoạt ảnh thở, nhún khi nói (`speaking`), nghiêng suy tư (`thinking`), nhảy ăn mừng (`hype`), và rung hoảng (`panic`). Có sẵn SVG avatar fallback nếu thiếu PNG, **Demo Sandbox Drawer** (phím `D`) và xuất phụ đề `.srt` tiếng Việt qua [src/subtitles.py](../../src/subtitles.py).

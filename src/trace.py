@@ -70,7 +70,7 @@ class AgentTraceLogger:
         needs_replan: bool = False,
         replan_reason: str = "",
     ) -> None:
-        """Record a single agent decision turn with RAG context, thinking, team plan, and fallback telemetry."""
+        """Record a single agent decision turn with thinking, team plan, and fallback telemetry."""
         if not self.enabled:
             return
         self._write(
@@ -92,12 +92,10 @@ class AgentTraceLogger:
                 "has_team_plan": bool(has_team_plan),
                 "needs_replan": bool(needs_replan),
                 "replan_reason": str(replan_reason or ""),
-                "retrieved_rules": list(getattr(decision, "retrieved_rules", []) or []),
                 "latency_ms": round(float(latency_ms), 2),
                 "model": getattr(decision, "model", ""),
                 "thought": getattr(decision, "thought", ""),
                 "subgoal": getattr(decision, "subgoal", ""),
-                "lesson": getattr(decision, "lesson", ""),
                 "raw_preview": str(getattr(decision, "raw", ""))[:400],
                 "obs_preview": obs_text[:600],
             }
@@ -113,34 +111,30 @@ class AgentTraceLogger:
         fallbacks: int,
         has_scouting: bool,
         battle_log: str,
-        rules_lessons: int,
-        pending_lessons: int,
         duration_sec: float,
         battle_idx: Optional[int] = None,
-        reflection_lessons: Optional[List[str]] = None,
+        hp_margin: Optional[float] = None,
     ) -> None:
-        """Record the end of a battle along with reflection outputs and KB counts."""
+        """Record the end of a battle."""
         if not self.enabled:
             return
         log_lines = len([ln for ln in (battle_log or "").splitlines() if ln.strip()])
-        self._write(
-            {
-                "event": "battle_end",
-                "battle_idx": battle_idx,
-                "episode_id": episode_id,
-                "won": bool(won),
-                "summary": summary,
-                "turns": int(turns),
-                "fallbacks": int(fallbacks),
-                "has_scouting": bool(has_scouting),
-                "log_lines": log_lines,
-                "battle_log_tail": (battle_log or "")[-1200:],
-                "reflection_lessons": list(reflection_lessons or []),
-                "rules_lessons": int(rules_lessons),
-                "pending_lessons": int(pending_lessons),
-                "duration_sec": round(float(duration_sec), 2),
-            }
-        )
+        payload: Dict[str, Any] = {
+            "event": "battle_end",
+            "battle_idx": battle_idx,
+            "episode_id": episode_id,
+            "won": bool(won),
+            "summary": summary,
+            "turns": int(turns),
+            "fallbacks": int(fallbacks),
+            "has_scouting": bool(has_scouting),
+            "log_lines": log_lines,
+            "battle_log_tail": (battle_log or "")[-1200:],
+            "duration_sec": round(float(duration_sec), 2),
+        }
+        if hp_margin is not None:
+            payload["hp_margin"] = round(float(hp_margin), 4)
+        self._write(payload)
 
     def close(self) -> None:
         with self._lock:

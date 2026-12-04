@@ -1,16 +1,16 @@
-# Module: Streaming Pipeline (`main.py`, `config.py`, `renderer.py`, `preview.py`, `streamer.py`)
+# Module: Streaming Pipeline (`main.py`, `config.py`, `renderer.py`, `preview.py`, `web_capture.py`, `subtitles.py`, `streamer.py`)
 
-Nhóm module này chịu trách nhiệm điều phối vòng lặp 30fps, dựng hình HUD 1280×720, phục vụ xem trước trên trình duyệt và đẩy video lên YouTube Live.
+Nhóm module này chịu trách nhiệm điều phối vòng lặp 30fps, dựng hình HUD 1280×720, phục vụ xem trước trên trình duyệt, chụp Web Studio, xuất phụ đề `.srt` và đẩy video lên YouTube Live.
 
 ---
 
 ## 1. [src/config.py](../../../src/config.py)
-- **`StreamConfig`**: Dataclass đọc toàn bộ cấu hình từ biến môi trường (`STREAM_MODE`, `YOUTUBE_STREAM_KEY`, `GAME_BACKEND`, `COLAB_API_URL`, `PREVIEW_PORT`, `POST_BATTLE_DELAY_SEC`, `VIEWER_TURN_SYNC_TIMEOUT_SEC`, `MIN_SUBTITLE_READ_SEC`, `AI_MEMORY_PATH`, `AI_KNOWLEDGE_DB_PATH`, v.v.).
+- **`StreamConfig`**: Dataclass đọc toàn bộ cấu hình từ biến môi trường (`STREAM_MODE`, `YOUTUBE_STREAM_KEY`, `GAME_BACKEND`, `COLAB_API_URL`, `PREVIEW_PORT`, `CAPTURE_WEB_PREVIEW`, `POST_BATTLE_DELAY_SEC`, `NO_LLM`, `USE_NEURAL_POLICY`, `NEURAL_MODEL_PATH`, `ENABLE_NEURAL_TRAINING`, `SUBTITLE_VI_PATH`, `AI_MEMORY_PATH`, `AI_KNOWLEDGE_DB_PATH`, v.v.).
 
 ## 2. [src/main.py](../../../src/main.py)
-- Điểm vào CLI (`python -m src.main`) với các cờ `--mock`, `--game dummy|showdown`, `--opponent`, `--colab-url`, `--max-seconds`, `--reset-kb`, `--trace`.
-- Khởi tạo `StreamConfig`, `BaseGame`, `SelfLearningKnowledgeBase`, `BaseLLMClient`, `GameAgent`, `AgentTraceLogger`, `StreamRenderer`, `LivePreviewServer`, `FFmpegStreamer`.
-- Vòng lặp chính duy trì tốc độ khung hình `30fps`, chạy `think_worker` ở thread nền (đồng bộ `viewer_busy`/`min_subtitle_read_sec` khi có trình duyệt kết nối, truyền `fallback_action=recommended_action`, cập nhật thoại trước `game.step()`, chờ hoạt ảnh kết trận rồi mới bật transition đếm ngược và `reset()`).
+- Điểm vào CLI (`python -m src.main`) với các cờ `--mock`, `--game dummy|showdown`, `--opponent`, `--server`, `--colab-url`, `--no-llm`, `--use-nn`, `--rl-train`, `--rl-only`, `--thinking`, `--no-thinking`, `--mode`, `--output`, `--subtitle-vi`, `--max-seconds`, `--trace`.
+- Khởi tạo `StreamConfig`, `BaseGame`, `BattleStatsStore`, `TacticalNeuralPolicy` (nếu bật `--use-nn`/`--rl-train`), `BaseLLMClient`, `GameAgent`, `AgentTraceLogger`, `StreamRenderer`, `LivePreviewServer`, `BrowserPreviewCapture`, `SubtitleExporter`, `FFmpegStreamer`.
+- Vòng lặp chính duy trì tốc độ khung hình `30fps`, chạy `think_worker` ở thread nền (Smart Router: `--no-llm` / `fast_path_action` / `agent.decide()`, cập nhật `rl_trajectory` nếu bật `--rl-train`, bắn bình luận Stream 2 bất đồng bộ, chờ hoạt ảnh kết trận rồi mới `reset()`).
 
 ## 3. [src/renderer.py](../../../src/renderer.py)
 - **`StreamRenderer`**: Ghép khung hình game (`640×480`) cùng tiêu đề, badge `LIVE`, thẻ suy nghĩ AI, mục tiêu chiến thuật, lịch sử nước đi và thanh telemetry thành ảnh RGB `1280×720`.

@@ -33,7 +33,7 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 12px;
+      padding: 4px;
       background: radial-gradient(circle at 50% 50%, #10192e 0%, #070b15 80%);
       overflow: hidden;
     }
@@ -141,122 +141,12 @@
       background: #050811;
     }
     #mjpeg-fallback.visible { display: block; }
-
-    #battle-result-overlay {
-      position: absolute;
-      inset: 0;
-      z-index: 15;
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
-      background: rgba(5, 8, 17, 0.58);
-      backdrop-filter: blur(4px);
-    }
-    #battle-result-overlay.visible {
-      display: flex;
-      animation: resultFadeIn 0.25s ease-out;
-    }
-    @keyframes resultFadeIn {
-      from { opacity: 0; }
-      to { opacity: 1; }
-    }
-    .result-card {
-      width: min(90%, 440px);
-      background: linear-gradient(160deg, rgba(13, 20, 38, 0.96), rgba(19, 16, 40, 0.96));
-      border: 2px solid #34d399;
-      border-radius: 16px;
-      padding: 18px 22px;
-      text-align: center;
-      box-shadow: 0 0 36px rgba(52, 211, 153, 0.28), 0 18px 42px rgba(0, 0, 0, 0.72);
-      animation: resultCardPop 0.32s cubic-bezier(0.2, 0.9, 0.3, 1.15);
-    }
-    #battle-result-overlay.result-loss .result-card {
-      border-color: #f87171;
-      box-shadow: 0 0 36px rgba(248, 113, 113, 0.28), 0 18px 42px rgba(0, 0, 0, 0.72);
-    }
-    @keyframes resultCardPop {
-      from { opacity: 0; transform: scale(0.88) translateY(10px); }
-      to { opacity: 1; transform: scale(1) translateY(0); }
-    }
-    .result-top {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      margin-bottom: 6px;
-    }
-    .result-score {
-      padding: 2px 10px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 800;
-      letter-spacing: 0.06em;
-      background: rgba(56, 189, 248, 0.16);
-      border: 1px solid rgba(56, 189, 248, 0.45);
-      color: #38bdf8;
-    }
-    .result-title {
-      font-size: 26px;
-      font-weight: 900;
-      letter-spacing: 0.04em;
-      color: #34d399;
-      text-shadow: 0 2px 12px rgba(52, 211, 153, 0.35);
-      margin-bottom: 6px;
-    }
-    #battle-result-overlay.result-loss .result-title {
-      color: #f87171;
-      text-shadow: 0 2px 12px rgba(248, 113, 113, 0.35);
-    }
-    .result-sub {
-      font-size: 12.5px;
-      color: #cbd5e1;
-      line-height: 1.4;
-      margin-bottom: 12px;
-    }
-    .result-countdown {
-      font-size: 12px;
-      font-weight: 800;
-      color: #f8fafc;
-      margin-bottom: 6px;
-      letter-spacing: 0.02em;
-    }
-    .result-bar-track {
-      width: 100%;
-      height: 7px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.22);
-      overflow: hidden;
-    }
-    .result-bar-fill {
-      width: 100%;
-      height: 100%;
-      border-radius: 999px;
-      background: linear-gradient(90deg, #34d399, #38bdf8);
-      transition: width 0.08s linear;
-    }
-    #battle-result-overlay.result-loss .result-bar-fill {
-      background: linear-gradient(90deg, #f87171, #c084fc);
-    }
   </style>
 </head>
 <body class="dark">
   <div id="arena-pane">
     <div id="battle-scale-wrap">
       <div class="battle"></div>
-    </div>
-    <div id="battle-result-overlay">
-      <div class="result-card">
-        <div class="result-top">
-          <span class="result-score" id="result-score">0W - 0L</span>
-        </div>
-        <div class="result-title" id="result-title">CHIẾN THẮNG!</div>
-        <div class="result-sub" id="result-sub"></div>
-        <div class="result-countdown" id="result-countdown">Trận tiếp theo sau 5s...</div>
-        <div class="result-bar-track">
-          <div class="result-bar-fill" id="result-bar-fill"></div>
-        </div>
-      </div>
     </div>
   </div>
   <div class="battle-log"></div>
@@ -306,16 +196,10 @@
       const waitEl = document.getElementById("waiting-overlay");
       const waitHintEl = document.getElementById("waiting-hint");
       const fallbackEl = document.getElementById("mjpeg-fallback");
-      const resultOverlayEl = document.getElementById("battle-result-overlay");
-      const resultScoreEl = document.getElementById("result-score");
-      const resultTitleEl = document.getElementById("result-title");
-      const resultSubEl = document.getElementById("result-sub");
-      const resultCountdownEl = document.getElementById("result-countdown");
-      const resultBarFillEl = document.getElementById("result-bar-fill");
 
       function updateLayoutScale() {
-        const availW = Math.max(260, (paneEl.clientWidth || window.innerWidth) - 24);
-        const availH = Math.max(180, (paneEl.clientHeight || window.innerHeight) - 24);
+        const availW = Math.max(260, (paneEl.clientWidth || window.innerWidth) - 8);
+        const availH = Math.max(180, (paneEl.clientHeight || window.innerHeight) - 8);
         const scale = Math.max(0.4, Math.min(availW / 640, availH / 360));
         wrapEl.style.width = Math.round(640 * scale) + "px";
         wrapEl.style.height = Math.round(360 * scale) + "px";
@@ -348,23 +232,9 @@
       let muted = true;
       let pendingSince = 0;
       let battleEndedAt = 0;
-      let activeTransition = null;
 
       if (window.BattleSound && typeof window.BattleSound.setMute === "function") {
         window.BattleSound.setMute(true);
-      }
-
-      function hideResultOverlay() {
-        activeTransition = null;
-        resultOverlayEl.classList.remove("visible", "result-win", "result-loss");
-      }
-
-      function syncTransitionState(tr) {
-        if (!tr || !tr.active) {
-          hideResultOverlay();
-          return;
-        }
-        activeTransition = tr;
       }
 
       function getQueueBacklog() {
@@ -391,34 +261,6 @@
         }
       }
 
-      function tickResultOverlay() {
-        if (activeTransition && activeTransition.active) {
-          const queueRunning = Boolean(
-            battle && (!battle.atQueueEnd || getQueueBacklog() > 0)
-          );
-          const readyToShow = !queueRunning && (!battle || Boolean(battle.ended));
-          if (readyToShow) {
-            const won = Boolean(activeTransition.won);
-            resultOverlayEl.classList.add("visible", won ? "result-win" : "result-loss");
-            resultOverlayEl.classList.remove(won ? "result-loss" : "result-win");
-            resultScoreEl.textContent = (activeTransition.wins || 0) + "W - " + (activeTransition.losses || 0) + "L";
-            resultTitleEl.textContent = (won ? "🏆 " : "💥 ") + (activeTransition.title || (won ? "CHIẾN THẮNG!" : "THẤT BẠI!"));
-            resultSubEl.textContent = activeTransition.subtitle || "";
-
-            const total = Math.max(0.5, Number(activeTransition.total_sec) || 6.0);
-            const remSec = Math.max(0, (Number(activeTransition.ends_at) || 0) - Date.now() / 1000);
-            const pct = Math.max(0, Math.min(100, (remSec / total) * 100));
-            resultBarFillEl.style.width = pct.toFixed(1) + "%";
-            const ceilSec = Math.max(1, Math.ceil(remSec));
-            resultCountdownEl.textContent = (won ? "Trận tiếp theo sau " : "Phục thù trận mới sau ") + ceilSec + "s...";
-          } else {
-            resultOverlayEl.classList.remove("visible", "result-win", "result-loss");
-          }
-        }
-        requestAnimationFrame(tickResultOverlay);
-      }
-      requestAnimationFrame(tickResultOverlay);
-
       function destroyBattle() {
         if (battle) {
           try { battle.destroy(); } catch (_) {}
@@ -444,7 +286,6 @@
 
       function initBattle(data) {
         destroyBattle();
-        hideResultOverlay();
         pendingSince = 0;
         battleEndedAt = 0;
         currentBattleId = data.battle_id || "";
@@ -516,7 +357,6 @@
                 }
               }
               initBattle(data);
-              syncTransitionState(data.transition);
             } else if (battle) {
               if (battle.ended && !battleEndedAt) {
                 battleEndedAt = now;
@@ -537,9 +377,6 @@
                 scrollLogToBottom();
               }
               syncAnimationSpeed();
-              syncTransitionState(data.transition);
-            } else {
-              syncTransitionState(data.transition);
             }
           }
         } catch (_) {

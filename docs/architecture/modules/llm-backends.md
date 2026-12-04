@@ -9,7 +9,7 @@ Nhóm module này trừu tượng hóa mọi phương thức suy luận LLM/Visi
 - **Các implementation**:
   - **`MockLLMClient`**: Tạo phản hồi giả lập tức thời theo heuristic đơn giản, dùng khi chạy `--mock` để test luồng game/stream không cần GPU.
   - **`RemoteColabClient`**: Gửi HTTP `POST /chat` (kèm `tier="fast"` hoặc `"smart"`) tới Google Colab tunnel URL (`--colab-url`).
-  - **`VLLMOpenAIClient`**: Gọi API chuẩn OpenAI `/v1/chat/completions`, hỗ trợ tách endpoint `fast` (`vllm_api_url`) và `smart` (`vllm_smart_api_url`), giới hạn ngân sách Thinking qua `THINKING_MAX_TOKENS` (mặc định `480`) và tự fallback sang non-thinking nếu `<think>` làm rỗng `content`.
+  - **`VLLMOpenAIClient`**: Gọi API chuẩn OpenAI `/v1/chat/completions`, hỗ trợ tách endpoint `fast` (`vllm_api_url`) và `smart` (`vllm_smart_api_url`) với `enable_thinking=False` để đảm bảo độ trễ ổn định và JSON hợp lệ.
   - **`TransformersQwenClient`**: Chạy mô hình `Qwen/Qwen3.5-4B` trực tiếp trên GPU cục bộ; lazy-import `torch`, `transformers`, `qwen_vl_utils` để tránh lỗi thiếu thư viện trên máy CPU.
 - **Tiện ích xử lý dữ liệu**:
   - `image_to_data_url()` / `_data_url_to_image()`: Mã hóa/giải mã ảnh PIL sang PNG base64 cho thông điệp multimodal.

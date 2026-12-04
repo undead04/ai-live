@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from scripts.verify_agent import verify_run
 from src.agent import AgentDecision, GameAgent
-from src.knowledge import SelfLearningKnowledgeBase
+from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, LLMResult
 from src.trace import AgentTraceLogger
 
@@ -40,9 +40,8 @@ class _ScriptedLLMClient(BaseLLMClient):
 
 def test_agent_decision_fallback_and_retrieved_rules() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
-        kb = SelfLearningKnowledgeBase(os.path.join(tmpdir, "obs.db"))
+        kb = BattleStatsStore(os.path.join(tmpdir, "obs.db"))
         try:
-            kb.add_fact("battle", "Luôn giữ Protect để đọc Fake Out ở lượt đầu.")
             agent = GameAgent(
                 llm=_ScriptedLLMClient(
                     [
@@ -51,14 +50,12 @@ def test_agent_decision_fallback_and_retrieved_rules() -> None:
                         "broken json {{{",
                     ]
                 ),
-                knowledge_base=kb,
+                stats_store=kb,
             )
 
             d1 = agent.decide("Fake Out Protect", ["move:protect", "switch:garchomp"])
             assert d1.used_fallback is False
             assert d1.action == "move:protect"
-            assert len(d1.retrieved_rules) == 1
-            assert "Protect" in d1.retrieved_rules[0]
 
             d2 = agent.decide("Turn 2", ["move:protect", "switch:garchomp"])
             assert d2.used_fallback is True
@@ -67,6 +64,9 @@ def test_agent_decision_fallback_and_retrieved_rules() -> None:
             d3 = agent.decide("Turn 3", ["move:protect", "switch:garchomp"])
             assert d3.used_fallback is True
             assert d3.action == "move:protect"
+
+            agent.learn_from_result("Thắng trận 1", won=True)
+            assert kb.count() == 1
         finally:
             kb.close()
     print("[OK] test_agent_decision_fallback_and_retrieved_rules")
@@ -87,7 +87,6 @@ def test_trace_logger_jsonl_and_noop() -> None:
             thought="Đánh mạnh!",
             action="move:thunderbolt",
             used_fallback=False,
-            retrieved_rules=["[battle|KIẾN THỨC] Rule 1"],
             raw='{"action":"move:thunderbolt"}',
         )
         logger.log_session_start("battle-gen9randombattle-1", "showdown", opponent="random", battle_idx=1)
@@ -108,11 +107,8 @@ def test_trace_logger_jsonl_and_noop() -> None:
             fallbacks=0,
             has_scouting=True,
             battle_log="T1: Thắng!",
-            rules_lessons=1,
-            pending_lessons=0,
             duration_sec=2.5,
             battle_idx=1,
-            reflection_lessons=["Giữ Thunderbolt để kết thúc Gyarados."],
         )
         logger.close()
 
@@ -121,10 +117,8 @@ def test_trace_logger_jsonl_and_noop() -> None:
         assert rows[0]["event"] == "session_start"
         assert rows[1]["event"] == "turn"
         assert rows[1]["used_fallback"] is False
-        assert rows[1]["retrieved_rules"] == ["[battle|KIẾN THỨC] Rule 1"]
         assert rows[1]["has_scouting"] is True
         assert rows[2]["event"] == "battle_end"
-        assert rows[2]["reflection_lessons"] == ["Giữ Thunderbolt để kết thúc Gyarados."]
         assert "T1: Thắng!" in rows[2]["battle_log_tail"]
     print("[OK] test_trace_logger_jsonl_and_noop")
 
@@ -137,12 +131,7 @@ def _write_jsonl(path: str, items: List[Dict[str, Any]]) -> None:
 
 def test_verify_agent_pass_and_fail_gates() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "clean.db")
-        kb = SelfLearningKnowledgeBase(db_path)
-        kb.record_lesson("battle", "T1", "Giữ Protect để đọc Fake Out ở lượt đầu.", outcome="reflection")
-        kb.close()
-
-        # 1. Clean Showdown trace + clean DB -> PASSED (including forced switch after faint!)
+        # 1. Clean Showdown trace -> PASSED (including forced switch after faint!)
         clean_trace = os.path.join(tmpdir, "clean.jsonl")
         _write_jsonl(
             clean_trace,
@@ -177,7 +166,7 @@ def test_verify_agent_pass_and_fail_gates() -> None:
                 },
             ],
         )
-        ok_report = verify_run(trace_path=clean_trace, db_path=db_path, min_battles=1)
+        ok_report = verify_run(trace_path=clean_trace, min_battles=1)
         assert ok_report["passed"] is True, ok_report
 
         # 2. High fallback rate + voluntary switch loop + missing scouting -> FAILED
@@ -222,16 +211,6 @@ def test_verify_agent_pass_and_fail_gates() -> None:
         assert "switch_loop_rate" in failed_names
         assert "scouting_coverage" in failed_names
         assert len(bad_report["offending_turns"]) >= 2
-
-        # 3. Poisoned KB entry -> kb_hygiene gate FAILS
-        bad_db = os.path.join(tmpdir, "poison.db")
-        kb2 = SelfLearningKnowledgeBase(bad_db)
-        kb2.record_lesson("battle", "T1", "Ground type là vũ khí hủy diệt với Water type!", outcome="lesson")
-        kb2.close()
-        poison_report = verify_run(trace_path=clean_trace, db_path=bad_db, min_battles=1)
-        assert poison_report["passed"] is False
-        assert any(g["name"] == "kb_hygiene" and not g["passed"] for g in poison_report["gates"])
-        assert len(poison_report["poisoned_kb_rows"]) == 1
     print("[OK] test_verify_agent_pass_and_fail_gates")
 
 
@@ -282,7 +261,6 @@ def test_decision_validation_retry_and_smart_fallback() -> None:
         "Turn 1",
         ["move:protect", "move:thunderbolt"],
         enable_thinking=True,
-        native_thinking=True,
         needs_replan=True,
         fallback_action="move:thunderbolt",
     )
@@ -290,7 +268,7 @@ def test_decision_validation_retry_and_smart_fallback() -> None:
     assert d2.used_fallback is False
     assert d2.action == "move:thunderbolt"
     assert ag2.memory.team_plan["win_con"] == ["garchomp"]
-    assert llm2.calls[0]["enable_thinking"] is True
+    assert llm2.calls[0]["enable_thinking"] is False
     assert llm2.calls[1]["enable_thinking"] is False
     assert llm2.calls[2]["enable_thinking"] is False
 

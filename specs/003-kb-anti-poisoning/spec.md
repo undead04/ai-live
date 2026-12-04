@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-01
 
-**Status**: Implemented (đã kiểm thử qua `test_core.py` và `test_kb_anti_poisoning.py`)
+**Status**: Superseded (SQLite FTS5 `rules`/`pending_lessons` simplified to `BattleStatsStore` in `src/knowledge.py`; learning moved to `TacticalNeuralPolicy` in `src/tactical_nn.py`)
 
 **Input**: Khắc phục tình trạng AI tự "đầu độc" `saves/knowledge.db` (lặp lại các câu sai về khắc hệ để tự cộng `+0.4` điểm lên `10.0`, ghi bài học từng lượt kể cả trận thua, và làm rác bảng `rules` bằng log thắng/thua).
 

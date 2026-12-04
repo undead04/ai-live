@@ -10,6 +10,7 @@ dependencies = [
     "requests>=2.31.0",
     "imageio-ffmpeg>=0.5.1",
     "poke-env>=0.17.0",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.optional-dependencies]

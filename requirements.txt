@@ -1,8 +1,0 @@
-pillow>=10.0.0
-numpy>=1.26.0
-poke-env>=0.17.0
-torch>=2.2.0
-transformers>=4.49.0
-accelerate>=0.30.0
-bitsandbytes>=0.43.0
-qwen-vl-utils>=0.0.8

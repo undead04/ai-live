@@ -24,17 +24,17 @@ Các thư viện bắt buộc khi chạy ở máy local (`--mock` hoặc `--cola
 | **Requests** | `>= 2.31.0` | `src/llm.py` | Gọi HTTP API tới `RemoteColabClient` (`/chat`) và `VLLMOpenAIClient` (`/v1/chat/completions`) |
 | **imageio-ffmpeg** | `>= 0.5.1` | `src/streamer.py` | Cung cấp binary `ffmpeg` dự phòng nếu máy không cài sẵn trong `PATH` |
 | **poke-env** | `>= 0.17.0` | `src/showdown_game.py`, `src/pokedex_knowledge.py` | Giao tiếp WebSocket với Pokémon Showdown và tra cứu `GenData` (khắc hệ, move, stats, ability) |
-| **sqlite3** (stdlib) | FTS5 built-in | `src/knowledge.py` | Lưu trữ tri thức dài hạn (`saves/knowledge.db`) và tìm kiếm toàn văn BM25 |
+| **sqlite3** (stdlib) | Built-in | `src/knowledge.py` | Lưu lịch sử thắng/thua (`BattleStatsStore` tại `saves/knowledge.db`) |
 
 ---
 
-## 3. Stack AI / GPU Tùy chọn (`[project.optional-dependencies].colab`)
+## 3. Stack AI / Deep RL / GPU Tùy chọn
 
-Các thư viện nặng được **lazy-import** trong `TransformersQwenClient` (`src/llm.py`) và `colab_ai_server.py` để máy local không cần GPU vẫn chạy được:
+Các thư viện nặng được **lazy-import** trong `TacticalNeuralPolicy` (`src/tactical_nn.py`), `TransformersQwenClient` (`src/llm.py`) và `colab_ai_server.py` để máy local chạy `--mock` hoặc `--colab-url` không cần GPU hay tải PyTorch khi chưa bật Deep RL (`--use-nn` / `scripts/train_rl.py`):
 
 | Gói | Phiên bản | Vai trò |
 | :--- | :--- | :--- |
-| **PyTorch** | `>= 2.2.0` | Runtime suy luận tensor trên GPU (CUDA T4 / L4 trên Google Colab) |
+| **PyTorch** | `>= 2.2.0` | Chạy `TacticalNeuralPolicy` (PPO-Clip Residual Actor-Critic trên CPU/CUDA) và `TransformersQwenClient` |
 | **Transformers** | `>= 4.49.0` | Nạp và chạy mô hình Vision-LLM (`Qwen/Qwen3.5-4B` mặc định) |
 | **Accelerate** & **bitsandbytes** | `>= 0.30.0`, `>= 0.43.0` | Phân bổ thiết bị `device_map` và lượng tử hóa 4-bit/8-bit |
 | **qwen-vl-utils** | `>= 0.0.8` | Tiền xử lý ảnh đầu vào (`MAX_VISION_PIXELS = 320 * 288`) cho dòng Qwen-VL |
@@ -58,5 +58,7 @@ Các thư viện nặng được **lazy-import** trong `TransformersQwenClient` 
 - **Dữ liệu văn bản & Set Showdown (`data/showdown/`)**: `abilities.json`, `items.json`, và `randbats_gen9_sets.json` (509 loài Gen 9 Random Battle) được xuất sẵn từ clone `pokemon-showdown` qua [scripts/export_showdown_text.py](../../scripts/export_showdown_text.py) (chỉ cần Node.js lúc chạy script export; runtime chính không phụ thuộc Node.js).
 - **Spec Kit** (`.specify/`, `.agents/skills/speckit-*`): Quy trình đặc tả → thiết kế → chia task → triển khai (`spec.md` → `plan.md` → `tasks.md`).
 - **AST Dependency Mapper** ([scripts/gen_map.py](../../scripts/gen_map.py)): Phân tích tĩnh mã nguồn `src/` bằng module `ast` để xuất bản đồ tương tác [docs/architecture_map.html](../architecture_map.html).
-- **Eval & DoD Verification (`scripts/`)**: [scripts/eval_battles.py](../../scripts/eval_battles.py) chạy đánh giá nhiều trận headless; [scripts/verify_agent.py](../../scripts/verify_agent.py) kiểm tra tự động DoD trên JSONL trace và SQLite KB.
-- **Test Suite** (`tests/`): `test_core.py`, `test_battle_knowledge.py`, `test_kb_anti_poisoning.py`, `test_ability_item_knowledge.py`, `test_battle_session_scouting.py`, `test_agent_trace_verify.py`, `test_showdown_e2e.py`.
+- **Deep RL Self-Play Trainer** ([scripts/train_rl.py](../../scripts/train_rl.py)): Huấn luyện `TacticalNeuralPolicy` bằng Self-Play + `heuristic` + `maxpower` trên Showdown local.
+- **VTuber Asset Prep** ([scripts/prepare_vtuber_assets.py](../../scripts/prepare_vtuber_assets.py)): Chuẩn hóa bộ sprite PNGTuber 768×768 RGBA nền trong suốt.
+- **Eval & DoD Verification (`scripts/`)**: [scripts/eval_battles.py](../../scripts/eval_battles.py) chạy đánh giá nhiều trận headless; [scripts/verify_agent.py](../../scripts/verify_agent.py) kiểm tra tự động DoD trên JSONL trace.
+- **Test Suite** (`tests/`): `test_core.py`, `test_ability_item_knowledge.py`, `test_agent_loop_b2.py`, `test_agent_trace_verify.py`, `test_battle_knowledge.py`, `test_battle_session_scouting.py`, `test_compact_memory_team_status.py`, `test_preview_broadcast.py`, `test_ranked_ladder.py`, `test_tactical_engine.py`, `test_tactical_nn.py`, `test_showdown_e2e.py`.

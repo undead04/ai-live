@@ -13,10 +13,39 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 LAYER_RULES = [
     ("Core & Điều phối", {"src/main.py", "src/config.py", "src/__init__.py"}),
-    ("Bộ não AI & Tri thức", {"src/agent.py", "src/llm.py", "src/knowledge.py", "colab_ai_server.py"}),
-    ("Môi trường Game", {"src/game.py", "src/showdown_game.py", "src/pokedex_knowledge.py"}),
-    ("Livestream & Giao diện", {"src/renderer.py", "src/preview.py", "src/streamer.py"}),
-    ("Kiểm thử", {"tests/test_core.py", "tests/test_showdown_e2e.py", "tests/test_battle_knowledge.py", "tests/test_kb_anti_poisoning.py"}),
+    (
+        "Bộ não AI & Deep RL",
+        {
+            "src/agent.py",
+            "src/llm.py",
+            "src/knowledge.py",
+            "src/tactical_nn.py",
+            "src/trace.py",
+            "src/persona.py",
+            "colab_ai_server.py",
+        },
+    ),
+    (
+        "Môi trường Game & Tầng 1",
+        {
+            "src/game.py",
+            "src/showdown_game.py",
+            "src/pokedex_knowledge.py",
+            "src/battle_scouting.py",
+            "src/tactical_engine.py",
+        },
+    ),
+    (
+        "Livestream & Giao diện",
+        {
+            "src/renderer.py",
+            "src/preview.py",
+            "src/streamer.py",
+            "src/subtitles.py",
+            "src/web_capture.py",
+        },
+    ),
+    ("Kiểm thử", {"tests/test_core.py", "tests/test_showdown_e2e.py", "tests/test_battle_knowledge.py", "tests/test_tactical_nn.py"}),
 ]
 
 

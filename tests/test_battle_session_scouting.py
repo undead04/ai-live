@@ -21,7 +21,7 @@ from src.battle_scouting import (
     snapshot_opponent_team,
 )
 from src.game import DummyBattleGame
-from src.knowledge import SelfLearningKnowledgeBase
+from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, LLMResult
 
 
@@ -51,7 +51,6 @@ class _ScriptedLLMClient(BaseLLMClient):
 def test_start_episode_and_memory_roundtrip() -> None:
     agent = GameAgent(llm=_ScriptedLLMClient([{"thought": "Ok", "action": "move:a", "subgoal": "G1"}]))
     agent.memory.grand_goal = "Win all"
-    agent.memory.lessons = ["Existing lesson"]
     agent.decide("Obs", ["move:a", "move:b"])
     assert len(agent.memory.session_turns) == 1
     assert agent.memory.step_count == 1
@@ -64,7 +63,6 @@ def test_start_episode_and_memory_roundtrip() -> None:
     assert agent.memory.history == []
     assert agent.memory.current_subgoal == ""
     assert agent.memory.grand_goal == "Win all"
-    assert agent.memory.lessons == ["Existing lesson"]
     assert agent.memory.step_count == 1
 
     restored = AgentMemory.from_dict(agent.memory.to_dict())
@@ -73,88 +71,23 @@ def test_start_episode_and_memory_roundtrip() -> None:
     print("[OK] test_start_episode_and_memory_roundtrip")
 
 
-def test_pending_lessons_and_win_promotion() -> None:
+def test_battle_stats_recording() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
-        kb = SelfLearningKnowledgeBase(os.path.join(tmpdir, "pending.db"))
+        store = BattleStatsStore(os.path.join(tmpdir, "stats.db"))
         try:
-            kb.add_fact("battle", "Static fact stays.")
             agent = GameAgent(
-                llm=_ScriptedLLMClient(
-                    [
-                        {
-                            "thought": "Giữ chủ lực.",
-                            "action": "move:protect",
-                            "subgoal": "Đọc đòn",
-                            "lesson": "Giữ Protect để đọc Fake Out ở lượt đầu",
-                        },
-                        {
-                            "thought": "Tiếp tục.",
-                            "action": "move:protect",
-                            "subgoal": "Đọc đòn",
-                            "lesson": "Giữ Protect để đọc Fake Out trong lượt đầu",
-                        },
-                    ]
-                ),
-                knowledge_base=kb,
+                llm=_ScriptedLLMClient([{"thought": "Giữ chủ lực.", "action": "move:protect"}]),
+                stats_store=store,
             )
-
-            # Loss: goes to pending_lessons, never rules or retrieve()
             agent.decide("Turn 1", ["move:protect"])
             agent.learn_from_result("Thua sau 10 lượt", won=False)
-            assert kb.count() == 1
-            assert kb.count_pending("battle") == 1
-            assert all("Protect" not in r for r in kb.retrieve("battle", "Protect Fake Out", limit=4))
-
-            # Later win with similar lesson -> promotes pending (+0.5 -> 2.5) and removes from pending
             agent.decide("Turn 1", ["move:protect"])
             agent.learn_from_result("Thắng sau 8 lượt", won=True)
-            assert kb.count_pending("battle") == 0
-            assert kb.count() == 2
-            score = kb._conn.execute(
-                "SELECT score FROM rules WHERE kind = 'lesson'"
-            ).fetchone()[0]
-            assert abs(score - 2.5) < 1e-6, f"Expected promoted score 2.5, got {score}"
+            st = store.get_battle_stats("battle")
+            assert st["total"] == 2 and st["wins"] == 1 and st["losses"] == 1
         finally:
-            kb.close()
-    print("[OK] test_pending_lessons_and_win_promotion")
-
-
-def test_end_of_battle_reflection_filtering_and_error_safety() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        kb = SelfLearningKnowledgeBase(os.path.join(tmpdir, "reflect.db"))
-        try:
-            llm = _ScriptedLLMClient(
-                [
-                    {
-                        "lessons": [
-                            "Chủ động giữ Hazard bằng cách đổi sang Ghost khi đối thủ muốn Rapid Spin.",
-                            "Ground type là vũ khí hủy diệt với Water type!",
-                        ]
-                    },
-                    "not valid json at all {{{",
-                ]
-            )
-            agent = GameAgent(llm=llm, knowledge_base=kb)
-            agent.learn_from_result(
-                "Thắng vs OppBot sau 15 lượt",
-                won=True,
-                battle_log="T1: Garchomp dùng Stealth Rock.\nT15: Chiến thắng!",
-            )
-            contents = [r[0] for r in kb._conn.execute("SELECT content FROM rules").fetchall()]
-            assert len(contents) == 1
-            assert "Rapid Spin" in contents[0]
-            assert all("hủy diệt" not in c for c in contents)
-
-            # Garbage reflection response must not crash
-            agent.learn_from_result(
-                "Thua vs OppBot sau 12 lượt",
-                won=False,
-                battle_log="T1: Bị hạ gục.",
-            )
-            assert kb.count_pending("battle") == 0
-        finally:
-            kb.close()
-    print("[OK] test_end_of_battle_reflection_filtering_and_error_safety")
+            store.close()
+    print("[OK] test_battle_stats_recording")
 
 
 def test_scouting_sheet_and_randbats() -> None:
@@ -232,8 +165,7 @@ def test_dummy_battle_game_session_hooks() -> None:
 
 if __name__ == "__main__":
     test_start_episode_and_memory_roundtrip()
-    test_pending_lessons_and_win_promotion()
-    test_end_of_battle_reflection_filtering_and_error_safety()
+    test_battle_stats_recording()
     test_scouting_sheet_and_randbats()
     test_diff_opponent_reveals()
     test_missing_randbats_json_graceful_fallback()

@@ -81,7 +81,7 @@ def test_team_plan_creation_locking_and_session_compaction() -> None:
     assert agent.memory.team_plan["win_con"] == ["scizor"]
     assert agent.memory.team_plan["sack"] == ["klefki"]
     assert agent.memory.team_plan_version == 1
-    assert llm.calls[0]["max_tokens"] == 380
+    assert llm.calls[0]["max_tokens"] == 240
 
     # Turn 2: needs_replan=False -> unsolicited team_plan MUST be ignored (locked!)
     agent.decide("Obs turn 2", ["move:playrough"], needs_replan=False)
@@ -91,10 +91,10 @@ def test_team_plan_creation_locking_and_session_compaction() -> None:
     assert "KẾ HOẠCH ĐỘI HÌNH (TEAM PLAN - ĐÃ KHÓA):" in user_t2
     assert "scizor" in user_t2
 
-    # Turn 3: check session_turns[-2:] compaction (only last 2 turns kept in messages)
+    # Turn 3: KV-cache single user turn layout keeps [system, user] and recent action trail
     agent.decide("Obs turn 3", ["move:playrough"], needs_replan=False)
-    # 1 system + 2 recent turns * 2 (user+assistant) + 1 current user = 6 messages
-    assert len(llm.calls[2]["messages"]) == 6
+    assert len(llm.calls[2]["messages"]) == 2
+    assert "Nước đi gần đây:" in llm.calls[2]["messages"][-1]["content"]
 
     # Turn 4: needs_replan=True -> plan unlocks and updates cleanly
     agent.decide(

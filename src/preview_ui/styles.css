@@ -46,21 +46,36 @@ html, body {
   width: 100%;
   height: 100%;
   display: grid;
-  grid-template-columns: 78% 22%;
+  grid-template-columns: 80% 20%;
   gap: 0;
 }
 
-/* === LEFT GAME COLUMN (~78%) === */
+/* === LEFT GAME COLUMN (~80%): ARENA TOP + LOWER-THIRD SUBTITLE === */
 .game-column {
   position: relative;
   width: 100%;
   height: 100%;
   min-width: 0;
   min-height: 0;
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   background: #070b15;
   border-right: 1px solid color-mix(in srgb, var(--mood-accent) 42%, #1e293b);
   overflow: hidden;
   transition: border-color 0.25s ease;
+}
+
+.game-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #050811;
 }
 
 #showdown-frame {
@@ -82,7 +97,7 @@ html, body {
 .game-column.mjpeg-mode #showdown-frame { display: none; }
 .game-column.mjpeg-mode #game-feed { display: block; }
 
-/* === RIGHT COMPACT VTUBER COLUMN (~22%) === */
+/* === RIGHT VTUBER COLUMN (~20%) === */
 .vtuber-column {
   position: relative;
   width: 100%;
@@ -96,28 +111,60 @@ html, body {
   gap: 8px;
   overflow: hidden;
   background:
-    radial-gradient(circle at 55% 78%, color-mix(in srgb, var(--mood-accent) 22%, transparent), transparent 64%),
+    radial-gradient(circle at 50% 68%, color-mix(in srgb, var(--mood-accent) 26%, transparent), transparent 66%),
     linear-gradient(180deg, #090e1d 0%, #0d1326 60%, #070a14 100%);
   transition: background 0.3s ease;
 }
 
-/* Compact Speech Bubble */
+.vtuber-status-card {
+  margin-bottom: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(13, 20, 38, 0.88);
+  border: 1px solid color-mix(in srgb, var(--mood-accent) 48%, #334155);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mood-accent);
+  box-shadow: 0 0 10px var(--mood-accent);
+  flex-shrink: 0;
+}
+
+.live-label {
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #e2e8f0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Lower-Third Commentary Bar (under arena) */
 .speech-zone {
   position: relative;
   z-index: 4;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  flex-shrink: 0;
+  width: 100%;
+  flex: 0 0 auto;
 }
 
 .speech-bubble {
   width: 100%;
-  background: rgba(13, 20, 38, 0.94);
+  background: linear-gradient(160deg, rgba(13, 20, 38, 0.96), rgba(10, 15, 30, 0.96));
   border: 2px solid color-mix(in srgb, var(--mood-accent) 72%, #334155);
-  border-radius: 16px;
-  padding: 10px 12px;
-  box-shadow: 0 0 22px color-mix(in srgb, var(--mood-accent) 20%, transparent), 0 10px 24px rgba(0, 0, 0, 0.55);
+  border-radius: 14px;
+  padding: 9px 16px 10px;
+  box-shadow: 0 0 22px color-mix(in srgb, var(--mood-accent) 18%, transparent), 0 10px 24px rgba(0, 0, 0, 0.55);
   transition: border-color 0.25s ease, box-shadow 0.25s ease;
 }
 
@@ -125,8 +172,8 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 6px;
+  gap: 8px;
+  margin-bottom: 4px;
 }
 
 .speaker-tag {
@@ -140,14 +187,14 @@ html, body {
 .speech-meta-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
 .action-pill {
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 800;
-  padding: 2px 7px;
+  padding: 2px 9px;
   border-radius: 999px;
   background: rgba(56, 189, 248, 0.14);
   border: 1px solid rgba(56, 189, 248, 0.42);
@@ -155,7 +202,7 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 120px;
+  max-width: 220px;
 }
 
 .brainwave {
@@ -188,25 +235,30 @@ html, body {
 }
 
 .speech-text {
-  font-size: clamp(12.5px, 1.12vw, 16.5px);
+  font-size: clamp(16px, 1.42vw, 22px);
   font-weight: 700;
-  line-height: 1.38;
+  line-height: 1.32;
   color: #f8fafc;
-  min-height: 3.9em;
-  max-height: 6.9em;
+  min-height: 2.55em;
+  max-height: 3.95em;
   overflow: hidden;
   word-break: break-word;
 }
 
-.speech-tail {
-  width: 14px;
-  height: 14px;
-  margin-top: -8px;
-  background: rgba(13, 20, 38, 0.94);
-  border-right: 2px solid color-mix(in srgb, var(--mood-accent) 72%, #334155);
-  border-bottom: 2px solid color-mix(in srgb, var(--mood-accent) 72%, #334155);
-  transform: rotate(45deg);
-  transition: border-color 0.25s ease;
+.speech-sub-vi {
+  display: none;
+  margin-top: 4px;
+  font-size: clamp(12px, 1.02vw, 15px);
+  font-weight: 600;
+  line-height: 1.3;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.speech-sub-vi.visible {
+  display: block;
 }
 
 .kw-gold { color: var(--amber); font-weight: 900; }
@@ -217,11 +269,10 @@ html, body {
 /* Reactive PNGTuber Stage */
 .vtuber-stage {
   position: relative;
-  flex: 0 0 auto;
+  flex: 1 1 82%;
   width: 100%;
-  aspect-ratio: 1 / 1;
-  max-height: 55%;
-  min-height: 220px;
+  max-height: 84%;
+  min-height: 260px;
   display: flex;
   align-items: flex-end;
   justify-content: center;

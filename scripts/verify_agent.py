@@ -1,17 +1,14 @@
-"""Automated Definition-of-Done (DoD) verifier for ai-live agent JSONL traces and SQLite KB."""
+"""Automated Definition-of-Done (DoD) verifier for ai-live agent JSONL traces."""
 
 import argparse
 import json
 from pathlib import Path
-import sqlite3
 import sys
 from typing import Any, Dict, List, Optional
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
-
-from src.agent import _is_type_chart_claim  # noqa: E402
 
 
 def _percentile(values: List[float], pct: float) -> float:
@@ -22,44 +19,9 @@ def _percentile(values: List[float], pct: float) -> float:
     return ordered[idx]
 
 
-def _check_kb_hygiene(db_path: str) -> List[Dict[str, str]]:
-    violations: List[Dict[str, str]] = []
-    if not db_path or not Path(db_path).is_file():
-        return violations
-
-    conn = sqlite3.connect(db_path)
-    try:
-        tables = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if "rules" in tables:
-            for row_id, topic, content in conn.execute(
-                "SELECT id, topic, content FROM rules WHERE kind = 'lesson'"
-            ).fetchall():
-                txt = str(content or "").strip()
-                if _is_type_chart_claim(txt) or txt.startswith("Thắng trận:") or txt.startswith("Thua trận:"):
-                    violations.append(
-                        {"table": "rules", "id": str(row_id), "topic": str(topic), "content": txt}
-                    )
-        if "pending_lessons" in tables:
-            for row_id, topic, content in conn.execute(
-                "SELECT id, topic, content FROM pending_lessons"
-            ).fetchall():
-                txt = str(content or "").strip()
-                if _is_type_chart_claim(txt) or txt.startswith("Thắng trận:") or txt.startswith("Thua trận:"):
-                    violations.append(
-                        {"table": "pending_lessons", "id": str(row_id), "topic": str(topic), "content": txt}
-                    )
-    finally:
-        conn.close()
-    return violations
-
-
 def verify_run(
     *,
     trace_path: str,
-    db_path: Optional[str] = None,
     min_battles: int = 1,
     max_fallback_rate: float = 0.15,
     max_switch_loop_rate: float = 0.15,
@@ -67,7 +29,7 @@ def verify_run(
     min_win_rate: float = 0.0,
     require_scouting: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Evaluate a JSONL agent trace and optional SQLite KB against quantitative DoD gates."""
+    """Evaluate a JSONL agent trace against quantitative DoD gates."""
     tpath = Path(trace_path)
     if not tpath.is_file():
         raise FileNotFoundError(f"Trace file not found: {trace_path}")
@@ -165,8 +127,6 @@ def verify_run(
     scouting_battles = sum(1 for b in battle_ends if b.get("has_scouting"))
     logged_battles = sum(1 for b in battle_ends if int(b.get("log_lines") or 0) > 0)
 
-    poisoned_kb_rows = _check_kb_hygiene(db_path) if db_path else []
-
     gates: List[Dict[str, Any]] = [
         {
             "name": "min_battles",
@@ -214,20 +174,10 @@ def verify_run(
             }
         )
 
-    if db_path:
-        gates.append(
-            {
-                "name": "kb_hygiene",
-                "passed": len(poisoned_kb_rows) == 0,
-                "detail": f"{len(poisoned_kb_rows)} poisoned entries",
-            }
-        )
-
     passed = all(g["passed"] for g in gates)
     return {
         "passed": passed,
         "trace_path": str(tpath),
-        "db_path": db_path,
         "summary": {
             "battles": total_battles,
             "wins": wins,
@@ -242,7 +192,6 @@ def verify_run(
         },
         "gates": gates,
         "offending_turns": offending_turns[:5],
-        "poisoned_kb_rows": poisoned_kb_rows[:5],
     }
 
 
@@ -260,19 +209,13 @@ def print_verify_report(report: Dict[str, Any]) -> None:
         for item in report["offending_turns"]:
             print(f"  - {item}")
 
-    if report["poisoned_kb_rows"]:
-        print("\n--- Poisoned KB Rows ---")
-        for item in report["poisoned_kb_rows"]:
-            print(f"  - [{item['table']}#{item['id']}] {item['content']}")
-
     verdict = "PASSED" if report["passed"] else "FAILED"
     print(f"\nOverall DoD Verdict: {verdict}")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify ai-live agent trace JSONL and KB against DoD gates.")
+    parser = argparse.ArgumentParser(description="Verify ai-live agent JSONL traces against DoD gates.")
     parser.add_argument("--trace", required=True, help="Path to JSONL trace file")
-    parser.add_argument("--db", default=None, help="Optional SQLite Knowledge Base path to check hygiene")
     parser.add_argument("--min-battles", type=int, default=1, help="Minimum completed battles (default: 1)")
     parser.add_argument(
         "--max-fallback-rate",
@@ -318,7 +261,6 @@ def main() -> int:
     try:
         report = verify_run(
             trace_path=args.trace,
-            db_path=args.db,
             min_battles=args.min_battles,
             max_fallback_rate=args.max_fallback_rate,
             max_switch_loop_rate=args.max_switch_loop_rate,

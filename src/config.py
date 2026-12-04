@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass, field
 import os
+from dotenv import load_dotenv
 
+# Loads variables from .env into the system environment
+load_dotenv()
 
 @dataclass
 class StreamConfig:
@@ -21,7 +24,18 @@ class StreamConfig:
     # Persistence & output paths
     memory_path: str = field(default_factory=lambda: os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json"))
     knowledge_db_path: str = field(default_factory=lambda: os.getenv("AI_KNOWLEDGE_DB_PATH", "saves/knowledge.db"))
+    no_llm: bool = field(default_factory=lambda: os.getenv("NO_LLM", "0") == "1")
+    use_neural_policy: bool = field(
+        default_factory=lambda: os.getenv("USE_NEURAL_POLICY", "0") == "1"
+    )
+    neural_model_path: str = field(
+        default_factory=lambda: os.getenv("NEURAL_MODEL_PATH", "saves/tactical_nn.pt")
+    )
+    enable_neural_training: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_NEURAL_TRAINING", "0") == "1"
+    )
     trace_path: str = field(default_factory=lambda: os.getenv("AI_TRACE_PATH", ""))
+    subtitle_vi_path: str = field(default_factory=lambda: os.getenv("SUBTITLE_VI_PATH", ""))
     dry_run_output: str = field(default_factory=lambda: os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4"))
 
     # Game backend settings
@@ -32,6 +46,17 @@ class StreamConfig:
         default_factory=lambda: os.getenv("SHOWDOWN_SERVER_URL", "ws://localhost:8000/showdown/websocket")
     )
     showdown_username: str = field(default_factory=lambda: os.getenv("SHOWDOWN_USERNAME", ""))
+    showdown_password: str = field(default_factory=lambda: os.getenv("SHOWDOWN_PASSWORD", ""))
+    showdown_team_path: str = field(default_factory=lambda: os.getenv("SHOWDOWN_TEAM_PATH", ""))
+    showdown_turn_timeout_sec: float = field(
+        default_factory=lambda: float(os.getenv("SHOWDOWN_TURN_TIMEOUT_SEC", "45.0"))
+    )
+    showdown_ladder_cooldown_sec: float = field(
+        default_factory=lambda: float(os.getenv("SHOWDOWN_LADDER_COOLDOWN_SEC", "3.0"))
+    )
+    showdown_max_battles: int = field(
+        default_factory=lambda: int(os.getenv("SHOWDOWN_MAX_BATTLES", "0"))
+    )
 
     # AI Agent & LLM settings
     colab_api_url: str = field(default_factory=lambda: os.getenv("COLAB_API_URL", ""))
@@ -56,20 +81,11 @@ class StreamConfig:
     always_thinking: bool = field(
         default_factory=lambda: os.getenv("ALWAYS_THINKING", "0") == "1"
     )
-    native_thinking: bool = field(
-        default_factory=lambda: os.getenv("NATIVE_THINKING", "0") == "1"
-    )
     think_interval_sec: float = field(
-        default_factory=lambda: float(os.getenv("THINK_INTERVAL_SEC", "1.5"))
+        default_factory=lambda: float(os.getenv("THINK_INTERVAL_SEC", "0.15"))
     )
     post_battle_delay_sec: float = field(
-        default_factory=lambda: float(os.getenv("POST_BATTLE_DELAY_SEC", "6.0"))
-    )
-    viewer_turn_sync_timeout_sec: float = field(
-        default_factory=lambda: float(os.getenv("VIEWER_TURN_SYNC_TIMEOUT_SEC", "6.0"))
-    )
-    min_subtitle_read_sec: float = field(
-        default_factory=lambda: float(os.getenv("MIN_SUBTITLE_READ_SEC", "2.2"))
+        default_factory=lambda: float(os.getenv("POST_BATTLE_DELAY_SEC", "4.0"))
     )
     auto_save_interval_sec: int = 180
     max_history_items: int = 8
@@ -80,6 +96,7 @@ class StreamConfig:
     # Live MJPEG preview server (viewable in browser at http://localhost:8080)
     enable_preview: bool = field(default_factory=lambda: os.getenv("ENABLE_PREVIEW", "1") == "1")
     preview_port: int = field(default_factory=lambda: int(os.getenv("PREVIEW_PORT", "8080")))
+    capture_web_preview: bool = field(default_factory=lambda: os.getenv("CAPTURE_WEB_PREVIEW", "1") == "1")
 
     @property
     def rtmp_url(self) -> str:

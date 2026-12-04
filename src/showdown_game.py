@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+from pathlib import Path
 import random
 import threading
 import time
@@ -22,7 +24,11 @@ from poke_env.player import (
 )
 from poke_env.player.battle_order import BattleOrder, SingleBattleOrder
 from poke_env.ps_client.account_configuration import AccountConfiguration
-from poke_env.ps_client.server_configuration import ServerConfiguration
+from poke_env.ps_client.server_configuration import (
+    ServerConfiguration,
+    ShowdownServerConfiguration,
+)
+from poke_env.teambuilder import ConstantTeambuilder
 
 from src.game import (
     _BODY_FONT_CANDIDATES,
@@ -48,13 +54,12 @@ from src.pokedex_knowledge import (
     fmt_move_effects,
     fmt_stats_brief,
     known_item,
+    safe_move_priority,
 )
 from src.tactical_engine import (
     TacticalReport,
     analyze_battle_tactics,
-    classify_opponent_archetype,
     classify_own_team_roles,
-    detect_situation_tags,
 )
 
 
@@ -63,18 +68,53 @@ def _safe_set_result(fut: asyncio.Future, value: str) -> None:
         fut.set_result(value)
 
 
-_VOLATILE_EFFECT_LABELS: Tuple[Tuple[Effect, str], ...] = (
-    (Effect.LEECH_SEED, "Leech Seed"),
-    (Effect.SUBSTITUTE, "Substitute"),
-    (Effect.TAUNT, "Taunt"),
-    (Effect.ENCORE, "Encore"),
-    (Effect.YAWN, "Yawn"),
-    (Effect.CONFUSION, "Confusion"),
-    (Effect.DISABLE, "Disable"),
-    (Effect.TORMENT, "Torment"),
-    (Effect.HEAL_BLOCK, "Heal Block"),
-    (Effect.CURSE, "Curse"),
+def _unpack_pending(pending: Any) -> Tuple[Any, Any, Any, int]:
+    """Unpack a 3-tuple (legacy test fixture) or 4-tuple _pending entry."""
+    if len(pending) >= 4:
+        return pending[0], pending[1], pending[2], int(pending[3])
+    return pending[0], pending[1], pending[2], 0
+
+
+_RAW_VOLATILE_EFFECTS: Tuple[Tuple[str, str], ...] = (
+    ("LEECH_SEED", "Leech Seed"),
+    ("SUBSTITUTE", "Substitute"),
+    ("TAUNT", "Taunt"),
+    ("ENCORE", "Encore"),
+    ("YAWN", "Yawn"),
+    ("CONFUSION", "Confusion"),
+    ("DISABLE", "Disable"),
+    ("TORMENT", "Torment"),
+    ("HEAL_BLOCK", "Heal Block"),
+    ("CURSE", "Curse"),
+    ("PERISH1", "Perish 1"),
+    ("PERISH2", "Perish 2"),
+    ("PERISH3", "Perish 3"),
+    ("DESTINY_BOND", "Destiny Bond"),
+    ("FOCUS_ENERGY", "Focus Energy"),
+    ("MAGNET_RISE", "Magnet Rise"),
+    ("PROTOSYNTHESIS", "Protosynthesis"),
+    ("QUARK_DRIVE", "Quark Drive"),
 )
+_VOLATILE_EFFECT_LABELS: Tuple[Tuple[Effect, str], ...] = tuple(
+    (getattr(Effect, attr), label)
+    for attr, label in _RAW_VOLATILE_EFFECTS
+    if getattr(Effect, attr, None) is not None
+)
+_CHOICE_ITEMS_SET = frozenset({"choiceband", "choicespecs", "choicescarf"})
+_BENCH_REMOVAL_IDS = frozenset({"defog", "rapidspin", "courtchange", "mortalspin", "tidyup"})
+_BENCH_HEAL_IDS = frozenset(
+    {
+        "recover", "roost", "softboiled", "synthesis", "morningsun",
+        "moonlight", "slackoff", "shoreup", "milkdrink", "strengthsap", "wish",
+    }
+)
+_SIDE_LAYER_NAMES = frozenset({"SPIKES", "TOXIC_SPIKES"})
+_SIDE_TIMED_DURATIONS: Dict[str, int] = {
+    "TAILWIND": 4,
+    "REFLECT": 5,
+    "LIGHT_SCREEN": 5,
+    "AURORA_VEIL": 5,
+}
 
 _CANT_REASON_LABELS: Dict[str, str] = {
     "par": "tê liệt",
@@ -100,8 +140,86 @@ def _fmt_active_effects(mon: Optional[Pokemon]) -> str:
     return f"[{', '.join(names)}]" if names else ""
 
 
-def _extract_protocol_failure_events(raw_msgs: Any, start_idx: int) -> Tuple[List[str], int]:
-    """Scan newly arrived Showdown _replay_data messages for move failures/immunities/misses."""
+def _is_mon_terastallized(mon: Optional[Pokemon]) -> bool:
+    if mon is None:
+        return False
+    return bool(getattr(mon, "is_terastallized", False) or getattr(mon, "terastallized", False))
+
+
+def _fmt_side_conditions(sc_map: Optional[Dict[Any, Any]], current_turn: int) -> str:
+    """Format side conditions with stack counts (Spikes/Toxic Spikes) or remaining turns."""
+    if not sc_map:
+        return ""
+    parts: List[str] = []
+    cur_t = int(current_turn or 0)
+    for sc, val in sc_map.items():
+        name = getattr(sc, "name", None) or str(sc)
+        if name in _SIDE_LAYER_NAMES and isinstance(val, (int, float)) and int(val) > 0:
+            parts.append(f"{name} x{int(val)}")
+        elif name in _SIDE_TIMED_DURATIONS and cur_t > 0 and isinstance(val, (int, float)) and 0 < int(val) <= cur_t:
+            dur = _SIDE_TIMED_DURATIONS[name]
+            rem = max(1, min(dur, dur - (cur_t - int(val))))
+            parts.append(f"{name} (~{rem} lượt)")
+        else:
+            parts.append(name)
+    return ", ".join(parts)
+
+
+def _fmt_timed_conditions(
+    cond_map: Optional[Dict[Any, Any]],
+    current_turn: int,
+    default_duration: int = 5,
+) -> str:
+    """Format active weather/field conditions with estimated remaining turns."""
+    if not cond_map:
+        return ""
+    parts: List[str] = []
+    cur_t = int(current_turn or 0)
+    for cond, val in cond_map.items():
+        name = getattr(cond, "name", None) or str(cond)
+        if cur_t > 0 and isinstance(val, (int, float)) and 0 < int(val) <= cur_t:
+            rem = max(1, min(default_duration, default_duration - (cur_t - int(val))))
+            parts.append(f"{name} (~{rem} lượt)")
+        else:
+            parts.append(name)
+    return ", ".join(parts)
+
+
+def _fmt_bench_utility_tags(mon: Optional[Pokemon]) -> str:
+    """Return compact utility role tags (Phá bẫy / Hồi máu / Ưu tiên) for a reserve Pokémon."""
+    if mon is None:
+        return ""
+    moves = (getattr(mon, "moves", None) or {}).values()
+    if not moves:
+        return ""
+    has_removal = False
+    has_heal = False
+    has_prio = False
+    for mv in moves:
+        mid = _norm_id(getattr(mv, "id", ""))
+        if mid in _BENCH_REMOVAL_IDS:
+            has_removal = True
+        if mid in _BENCH_HEAL_IDS or float(getattr(mv, "heal", 0) or 0) > 0:
+            has_heal = True
+        if getattr(mv, "category", None) != MoveCategory.STATUS and safe_move_priority(mv) > 0:
+            has_prio = True
+    tags: List[str] = []
+    if has_removal:
+        tags.append("Phá bẫy")
+    if has_heal:
+        tags.append("Hồi máu")
+    if has_prio:
+        tags.append("Ưu tiên")
+    return "Tiện ích: " + "/".join(tags) if tags else ""
+
+
+def _extract_protocol_failure_events(
+    raw_msgs: Any,
+    start_idx: int,
+    *,
+    player_role: str = "",
+) -> Tuple[List[str], int]:
+    """Scan newly arrived Showdown _replay_data messages for opponent moves and move failures/immunities/misses."""
     msgs = list(raw_msgs or ())
     total = len(msgs)
     cursor = max(0, min(int(start_idx), total))
@@ -118,6 +236,7 @@ def _extract_protocol_failure_events(raw_msgs: Any, start_idx: int) -> Tuple[Lis
             last_actor = _clean_proto_ident(parts[1])
             last_move = parts[2].strip()
 
+    role_clean = (player_role or "").strip()
     events: List[str] = []
     for msg in msgs[cursor:]:
         if not msg:
@@ -129,8 +248,11 @@ def _extract_protocol_failure_events(raw_msgs: Any, start_idx: int) -> Tuple[Lis
             continue
         tag = parts[0]
         if tag == "move" and len(parts) >= 3:
-            last_actor = _clean_proto_ident(parts[1])
+            raw_ident = parts[1].strip()
+            last_actor = _clean_proto_ident(raw_ident)
             last_move = parts[2].strip()
+            if role_clean and raw_ident and not raw_ident.startswith(role_clean):
+                events.append(f"{last_actor} địch dùng {last_move}.")
         elif tag == "-fail":
             target = _clean_proto_ident(parts[1]) if len(parts) > 1 else ""
             reason = parts[2].strip() if len(parts) > 2 and not parts[2].startswith("[") else ""
@@ -173,6 +295,118 @@ def _resolve_showdown_username(username: str = "") -> str:
 def _build_opponent_username() -> str:
     """Build a compact, clearly distinct bot opponent username for Showdown battles."""
     return f"RivalBot{random.randint(10, 99)}"
+
+
+_OFFICIAL_SERVER_ALIASES = frozenset(
+    {"official", "showdown", "play.pokemonshowdown.com", "https://play.pokemonshowdown.com"}
+)
+_LOCAL_SERVER_ALIASES = frozenset({"local", "localhost"})
+_RANDOM_FORMAT_TOKENS = ("random", "factory", "challengecup", "hackmonscup")
+
+
+def _resolve_server_configuration(server_url: str) -> ServerConfiguration:
+    """Resolve user server input ('official', 'local', or ws/wss URL) into poke-env ServerConfiguration."""
+    raw = (server_url or "").strip()
+    low = raw.lower().rstrip("/")
+    if low in _OFFICIAL_SERVER_ALIASES:
+        return ShowdownServerConfiguration
+    if not raw or low in _LOCAL_SERVER_ALIASES:
+        return ServerConfiguration(
+            "ws://localhost:8000/showdown/websocket",
+            "https://play.pokemonshowdown.com/action.php?",
+        )
+    return ServerConfiguration(raw, "https://play.pokemonshowdown.com/action.php?")
+
+
+def _is_official_server_url(server_url: str) -> bool:
+    """Return True if the resolved Showdown server points to official Pokémon Showdown."""
+    ws_url = _resolve_server_configuration(server_url).websocket_url.lower()
+    if "localhost" in ws_url or "127.0.0.1" in ws_url:
+        return False
+    return "psim.us" in ws_url or "pokemonshowdown.com" in ws_url
+
+
+def _format_requires_team(battle_format: str) -> bool:
+    """Return True if the Singles format requires a user-provided custom team."""
+    fmt = (battle_format or "").strip().lower()
+    return not any(tok in fmt for tok in _RANDOM_FORMAT_TOKENS)
+
+
+def _load_custom_team(team_path: str) -> str:
+    """Validate and parse a Showdown/Pokepaste team file into a packed Showdown team string."""
+    clean_path = (team_path or "").strip()
+    if not clean_path or not os.path.isfile(clean_path):
+        raise ValueError(f"Không tìm thấy tệp đội hình: '{clean_path or '(trống)'}'.")
+    try:
+        raw = Path(clean_path).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError(f"Không thể đọc tệp đội hình '{clean_path}': {exc}") from exc
+    if not raw:
+        raise ValueError(f"Tệp đội hình '{clean_path}' đang rỗng.")
+    try:
+        tb = ConstantTeambuilder(raw)
+    except Exception as exc:
+        raise ValueError(f"Đội hình trong '{clean_path}' không đúng định dạng Showdown/Pokepaste: {exc}") from exc
+    mons = getattr(tb, "team", None) or []
+    packed = (tb.yield_team() or "").strip()
+    if not mons or not packed or not all(
+        (getattr(m, "species", None) or getattr(m, "nickname", None)) and getattr(m, "moves", None)
+        for m in mons
+    ):
+        raise ValueError(f"Đội hình trong '{clean_path}' không chứa Pokémon hợp lệ.")
+    return packed
+
+
+def _select_teampreview_order(battle: AbstractBattle) -> str:
+    """Choose a deterministic valid lead order for Singles Team Preview."""
+    team_mons = list((getattr(battle, "team", None) or {}).values())
+    if not team_mons:
+        return "/team 123456"
+
+    opp_mons = list((getattr(battle, "opponent_team", None) or {}).values())
+    scored: List[Tuple[float, int]] = []
+    for idx, mon in enumerate(team_mons, start=1):
+        spe = float((getattr(mon, "base_stats", None) or {}).get("spe", 0) or 0)
+        score = spe * 0.01
+        for opp in opp_mons:
+            risk = defensive_risk(mon, opp)
+            if "miễn nhiễm" in risk:
+                score += 2.0
+            elif "kháng" in risk:
+                score += 0.8
+            elif "yếu" in risk:
+                score -= 1.2
+            best = best_move_summary(mon, opp)
+            if "x4" in best:
+                score += 1.5
+            elif "x2" in best:
+                score += 0.7
+        scored.append((score, -idx))
+
+    best_lead = -max(scored)[1]
+    order = [best_lead] + [i for i in range(1, len(team_mons) + 1) if i != best_lead]
+    for i in order:
+        team_mons[i - 1]._selected_in_teampreview = True
+    return "/team " + "".join(str(i) for i in order)
+
+
+def _extract_fatal_server_error(message: str) -> str:
+    """Detect fatal Showdown server auth/team/ladder errors from a raw websocket frame."""
+    for line in (message or "").splitlines():
+        if line.startswith("|nametaken|"):
+            return "Đăng nhập Pokémon Showdown thất bại (tên tài khoản không hợp lệ hoặc sai mật khẩu)."
+        if line.startswith("|popup|"):
+            low = line.lower()
+            if any(tok in low for tok in ("team was rejected", "your team", "not allowed", "invalid team", "banned")):
+                return "Đội hình cố định bị máy chủ Showdown từ chối do không hợp lệ với thể thức."
+            if any(tok in low for tok in ("wrong password", "login", "registered", "throttle", "locked")):
+                return "Máy chủ Showdown từ chối xác thực tài khoản hoặc giới hạn tìm trận."
+    return ""
+
+
+def _is_chat_protocol_line(line: str) -> bool:
+    """Return True if a Showdown protocol line is a chat message from players."""
+    return (line or "").startswith(("|c|", "|c:|", "|chat|"))
 
 
 def _extract_updatesearch_games(message: str) -> List[str]:
@@ -262,17 +496,53 @@ class _LLMBridgePlayer(Player):
         orig_handle_message = self.ps_client._handle_message
 
         async def _guarded_handle_message(message: str) -> Any:
+            fatal = _extract_fatal_server_error(message)
+            if fatal:
+                self._game._set_fatal_error(fatal)
+                return None
             if not self._game._accepting_battles:
                 stale = _extract_updatesearch_games(message)
                 if stale:
                     with self._game._lock:
                         self._game._stale_battle_tags.update(stale)
-            return await orig_handle_message(message)
+            try:
+                return await orig_handle_message(message)
+            except Exception as exc:
+                if "|challstr|" in (message or ""):
+                    self._game._set_fatal_error(
+                        "Không thể đăng nhập Pokémon Showdown (kiểm tra tên tài khoản, mật khẩu hoặc kết nối)."
+                    )
+                    return None
+                raise exc
 
         self.ps_client._handle_message = _guarded_handle_message  # type: ignore[method-assign]
+
+        async def _listen_with_reconnect() -> None:
+            reconnect_attempt = 0
+            while not self._game._stopped and not self._game._fatal_error:
+                started_at = time.monotonic()
+                await self.ps_client.listen()
+                if self._game._stopped or self._game._fatal_error:
+                    break
+                if (time.monotonic() - started_at) >= 15.0:
+                    reconnect_attempt = 0
+                reconnect_attempt += 1
+                delay = min(15.0, 2.0 * reconnect_attempt)
+                self.ps_client.logged_in.clear()
+                self._game._on_websocket_disconnected()
+                print(
+                    f"[ShowdownGame] Mất kết nối WebSocket ({self.username}), "
+                    f"tự động kết nối lại sau {delay:.0f}s (lần {reconnect_attempt})...",
+                    flush=True,
+                )
+                await asyncio.sleep(delay)
+
         self.ps_client._listening_coroutine = asyncio.run_coroutine_threadsafe(
-            self.ps_client.listen(), self.ps_client.loop
+            _listen_with_reconnect(), self.ps_client.loop
         )
+
+    def teampreview(self, battle: AbstractBattle) -> str:
+        return _select_teampreview_order(battle)
 
     async def _handle_battle_message(self, split_messages: List[List[str]]) -> None:
         battle_tag = (
@@ -307,8 +577,20 @@ class _LLMBridgePlayer(Player):
             return self.choose_default_move()
 
         fut = asyncio.get_running_loop().create_future()
-        self._game._publish_request(battle, label_map, fut)
-        chosen_label = await fut
+        token = self._game._publish_request(battle, label_map, fut)
+        timeout_sec = self._game.turn_timeout_sec
+        if timeout_sec > 0:
+            try:
+                chosen_label = await asyncio.wait_for(fut, timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                fallback_label = self._game._expire_pending_request(token)
+                chosen_label = fallback_label or next(iter(label_map))
+                print(
+                    f"[ShowdownGame] Quá thời gian lượt ({timeout_sec:.0f}s), chọn nhanh: {chosen_label}",
+                    flush=True,
+                )
+        else:
+            chosen_label = await fut
         return label_map.get(chosen_label) or self.choose_default_move()
 
     def _battle_finished_callback(self, battle: AbstractBattle) -> None:
@@ -316,7 +598,7 @@ class _LLMBridgePlayer(Player):
 
 
 class ShowdownGame(BaseGame):
-    """Connects GameAgent to a Pokémon Showdown server (singles gen9randombattle)."""
+    """Connects GameAgent to a Pokémon Showdown server (singles random & custom-team formats)."""
 
     def __init__(
         self,
@@ -324,8 +606,14 @@ class ShowdownGame(BaseGame):
         opponent: str = "heuristic",
         server_url: str = "ws://localhost:8000/showdown/websocket",
         username: str = "",
+        password: str = "",
+        team_path: str = "",
         request_timeout: float = 2.0,
         post_battle_delay_sec: float = 0.0,
+        turn_timeout_sec: float = 0.0,
+        ladder_cooldown_sec: float = 5.0,
+        max_battles: int = 0,
+        nn_policy: Optional[Any] = None,
     ) -> None:
         fmt = (battle_format or "gen9randombattle").strip().lower()
         if "doubles" in fmt or "vgc" in fmt:
@@ -335,6 +623,14 @@ class ShowdownGame(BaseGame):
         self.opponent_mode = (opponent or "heuristic").strip().lower()
         self.request_timeout = request_timeout
         self.post_battle_delay_sec = max(0.0, float(post_battle_delay_sec))
+        self.ladder_cooldown_sec = max(1.0, float(ladder_cooldown_sec)) if self.opponent_mode == "ladder" else 0.0
+        if turn_timeout_sec > 0:
+            self.turn_timeout_sec = float(turn_timeout_sec)
+        elif self.opponent_mode == "ladder":
+            self.turn_timeout_sec = 45.0
+        else:
+            self.turn_timeout_sec = 0.0
+        self.max_battles = max(0, int(max_battles))
         self._next_battle_after: float = 0.0
 
         self._font_title = _load_font(_FONT_CANDIDATES, 20)
@@ -348,8 +644,16 @@ class ShowdownGame(BaseGame):
         self._stale_battle_tags: set[str] = set()
         self._forfeited_stale_tags: set[str] = set()
         self._pending: Optional[
-            Tuple[AbstractBattle, Dict[str, SingleBattleOrder], asyncio.Future]
+            Tuple[AbstractBattle, Dict[str, SingleBattleOrder], asyncio.Future, int]
         ] = None
+        self._pending_token: int = 0
+        self._last_observed_token: int = 0
+        self._pending_fallback_action: str = ""
+        self._timed_out_tokens: set[int] = set()
+        self._completed_battles: int = 0
+        self._fatal_error: str = ""
+        self._battle_task: Optional[asyncio.Task[Any]] = None
+        self._searching_ladder: bool = False
         self._current_battle: Optional[AbstractBattle] = None
         self._finished_result: Optional[Tuple[bool, str]] = None
         self._frame_cache: Optional[Image.Image] = None
@@ -363,6 +667,7 @@ class ShowdownGame(BaseGame):
         self._last_battle_tag = ""
         self._replay_log_cursor = 0
         self._last_chosen_action = ""
+        self._recent_chosen_actions: List[str] = []
         self._opp_switched_last_turn: bool = False
         self._win_con: Tuple[str, ...] = ()
         self._sack: Tuple[str, ...] = ()
@@ -370,15 +675,28 @@ class ShowdownGame(BaseGame):
         self._broken_wincon_reported: set[str] = set()
         self._seen_opp_for_plan: set[str] = set()
         self._endgame_replanned: bool = False
-        self._opp_turns: int = 0
-        self._opp_switches: int = 0
-        self._opp_tactical_moves: int = 0
-        self._opp_tera_turn: int = 0
+        self._nn_policy = nn_policy
+        self._pending_rl_obs: Optional[Tuple[List[str], Dict[str, List[float]], Dict[str, float]]] = None
+        self._battle_rl_steps: List[Dict[str, Any]] = []
 
-        server_cfg = ServerConfiguration(
-            server_url,
-            "https://play.pokemonshowdown.com/action.php?",
-        )
+        server_cfg = _resolve_server_configuration(server_url)
+        clean_password = (password or "").strip()
+
+        if self.opponent_mode == "ladder" and _is_official_server_url(server_url):
+            if not (username or "").strip() or not clean_password:
+                raise ValueError(
+                    "Đấu Rank trên máy chủ Pokémon Showdown chính thức cần cấu hình cả SHOWDOWN_USERNAME và SHOWDOWN_PASSWORD."
+                )
+
+        loaded_team: Optional[str] = None
+        if _format_requires_team(battle_format):
+            if not (team_path or "").strip():
+                raise ValueError(
+                    f"Thể thức '{battle_format}' yêu cầu đội hình cố định. Hãy cấu hình SHOWDOWN_TEAM_PATH hoặc truyền --team."
+                )
+            loaded_team = _load_custom_team(team_path)
+        elif (team_path or "").strip():
+            loaded_team = _load_custom_team(team_path)
 
         self.opponent: Optional[Player] = None
         opp_acct = AccountConfiguration(_build_opponent_username(), None)
@@ -388,6 +706,9 @@ class ShowdownGame(BaseGame):
             "max_concurrent_battles": 1,
             "server_configuration": server_cfg,
             "start_timer_on_battle_start": False,
+            "open_timeout": 30.0,
+            "ping_interval": 30.0,
+            "ping_timeout": 60.0,
         }
         if self.opponent_mode == "heuristic":
             self.opponent = SimpleHeuristicsPlayer(**opp_kwargs)
@@ -395,14 +716,14 @@ class ShowdownGame(BaseGame):
             self.opponent = RandomPlayer(**opp_kwargs)
         elif self.opponent_mode == "maxpower":
             self.opponent = MaxBasePowerPlayer(**opp_kwargs)
-        elif self.opponent_mode != "human":
+        elif self.opponent_mode not in ("human", "ladder"):
             raise ValueError(
-                f"Unknown showdown opponent '{opponent}'. Use heuristic, random, maxpower, or human."
+                f"Unknown showdown opponent '{opponent}'. Use heuristic, random, maxpower, human, or ladder."
             )
 
         # Showdown usernames must be <= 18 chars and cannot start with '_'
         acct_name = _resolve_showdown_username(username)
-        acct = AccountConfiguration(acct_name, None)
+        acct = AccountConfiguration(acct_name, clean_password or None)
 
         self.player = _LLMBridgePlayer(
             self,
@@ -411,6 +732,10 @@ class ShowdownGame(BaseGame):
             max_concurrent_battles=1,
             server_configuration=server_cfg,
             start_timer_on_battle_start=False,
+            open_timeout=30.0,
+            ping_interval=30.0,
+            ping_timeout=60.0,
+            team=loaded_team,
         )
 
         if self.opponent_mode == "human":
@@ -418,8 +743,48 @@ class ShowdownGame(BaseGame):
                 f"[ShowdownGame] Chế độ đấu người! Mở http://localhost:8000 và thách đấu bot '{self.player.username}' ({battle_format}).",
                 flush=True,
             )
+        elif self.opponent_mode == "ladder":
+            target_lbl = "Pokémon Showdown chính thức" if _is_official_server_url(server_url) else server_cfg.websocket_url
+            limit_lbl = f"{self.max_battles} trận" if self.max_battles > 0 else "không giới hạn"
+            print(
+                f"[ShowdownGame] Chế độ đấu Rank (Ladder) | Tài khoản: {self.player.username} | Máy chủ: {target_lbl} | Thể thức: {battle_format} | Giới hạn: {limit_lbl}",
+                flush=True,
+            )
 
         self._bg_future = asyncio.run_coroutine_threadsafe(self._battle_forever(), POKE_LOOP)
+
+    def _on_websocket_disconnected(self) -> None:
+        """Unblock any pending turn and cancel the active battle task so _battle_forever waits for reconnect."""
+        with self._cond:
+            if self._pending is not None:
+                _, label_map, fut, _ = _unpack_pending(self._pending)
+                self._pending = None
+                POKE_LOOP.call_soon_threadsafe(_safe_set_result, fut, next(iter(label_map), ""))
+            task = self._battle_task
+            self._cond.notify_all()
+        if task is not None and not task.done():
+            POKE_LOOP.call_soon_threadsafe(task.cancel)
+
+    def _set_fatal_error(self, message: str) -> None:
+        with self._cond:
+            if not self._fatal_error:
+                self._fatal_error = message
+            task = self._battle_task
+            self._cond.notify_all()
+        if task is not None and not task.done():
+            POKE_LOOP.call_soon_threadsafe(task.cancel)
+
+    def is_session_complete(self) -> bool:
+        with self._lock:
+            if self._fatal_error:
+                return True
+            if self.max_battles > 0 and self._completed_battles >= self.max_battles and self._finished_result is None:
+                return True
+            return False
+
+    def session_error(self) -> str:
+        with self._lock:
+            return self._fatal_error
 
     async def _forfeit_stale_room(self, battle_tag: str, *, join_first: bool = False) -> bool:
         tag = str(battle_tag or "").strip()
@@ -440,17 +805,20 @@ class ShowdownGame(BaseGame):
         return True
 
     async def _cleanup_stale_battles_on_startup(self) -> None:
-        waiters = [self.player.ps_client.logged_in.wait()]
-        if self.opponent is not None:
-            waiters.append(self.opponent.ps_client.logged_in.wait())
-        try:
-            await asyncio.wait_for(asyncio.gather(*waiters), timeout=10.0)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
+        wait_deadline = time.monotonic() + 12.0
+        while not self._stopped and not self._fatal_error and time.monotonic() < wait_deadline:
+            player_ready = self.player.ps_client.logged_in.is_set()
+            opp_ready = self.opponent is None or self.opponent.ps_client.logged_in.is_set()
+            if player_ready and opp_ready:
+                break
+            await asyncio.sleep(0.2)
 
-        if self._stopped:
+        if self._stopped or self._fatal_error:
+            return
+
+        if not self.player.ps_client.logged_in.is_set():
+            if self.opponent_mode == "ladder":
+                self._set_fatal_error("Hết thời gian chờ đăng nhập máy chủ Pokémon Showdown.")
             return
 
         await asyncio.sleep(0.4)
@@ -472,6 +840,11 @@ class ShowdownGame(BaseGame):
             self._accepting_battles = True
 
     async def _forfeit_and_leave_active_battles(self) -> None:
+        if self.opponent_mode == "ladder":
+            try:
+                await self.player.ps_client.send_message("/cancelsearch")
+            except Exception:
+                pass
         for b in list((getattr(self.player, "battles", None) or {}).values()):
             if not getattr(b, "finished", False):
                 tag = getattr(b, "battle_tag", "")
@@ -500,8 +873,13 @@ class ShowdownGame(BaseGame):
             await self._cleanup_stale_battles_on_startup()
         except asyncio.CancelledError:
             return
-        while not self._stopped:
-            while not self._stopped:
+        consecutive_errors = 0
+        while not self._stopped and not self._fatal_error:
+            if self.max_battles > 0 and self._completed_battles >= self.max_battles:
+                with self._cond:
+                    self._cond.notify_all()
+                break
+            while not self._stopped and not self._fatal_error:
                 with self._lock:
                     hold = (
                         (self.post_battle_delay_sec > 0 and self._finished_result is not None)
@@ -510,20 +888,50 @@ class ShowdownGame(BaseGame):
                 if not hold:
                     break
                 await asyncio.sleep(0.2)
-            if self._stopped:
+            if self._stopped or self._fatal_error:
+                break
+            if self.max_battles > 0 and self._completed_battles >= self.max_battles:
+                with self._cond:
+                    self._cond.notify_all()
+                break
+            while (
+                not self._stopped
+                and not self._fatal_error
+                and not self.player.ps_client.logged_in.is_set()
+            ):
+                await asyncio.sleep(0.25)
+            if self._stopped or self._fatal_error:
                 break
             try:
-                if self.opponent is not None:
-                    await self.player.battle_against(self.opponent, n_battles=1)
+                if self.opponent_mode == "ladder":
+                    self._searching_ladder = True
+                    coro = self.player.ladder(1)
+                elif self.opponent is not None:
+                    coro = self.player.battle_against(self.opponent, n_battles=1)
                 else:
-                    await self.player.accept_challenges(None, 1)
+                    coro = self.player.accept_challenges(None, 1)
+                task = asyncio.create_task(coro)
+                with self._lock:
+                    self._battle_task = task
+                try:
+                    await task
+                    consecutive_errors = 0
+                finally:
+                    self._searching_ladder = False
+                    with self._lock:
+                        if self._battle_task is task:
+                            self._battle_task = None
             except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                if self._stopped:
+                if self._stopped or self._fatal_error:
                     break
-                print(f"[ShowdownGame] Lỗi vòng đấu ({exc}), thử lại sau 1s...", flush=True)
-                await asyncio.sleep(1.0)
+                continue
+            except Exception as exc:
+                if self._stopped or self._fatal_error:
+                    break
+                consecutive_errors += 1
+                backoff = min(15.0, 2.0 * consecutive_errors) if self.opponent_mode == "ladder" else 1.0
+                print(f"[ShowdownGame] Lỗi vòng đấu ({type(exc).__name__}), thử lại sau {backoff:.0f}s...", flush=True)
+                await asyncio.sleep(backoff)
 
     def _append_battle_log_unlocked(self, turn: int, msg: str) -> None:
         self._battle_log.append(f"T{turn}: {msg}")
@@ -533,17 +941,11 @@ class ShowdownGame(BaseGame):
         me = battle.active_pokemon
         opp = battle.opponent_active_pokemon
         curr_opp = snapshot_opponent_team(battle.opponent_team)
-        opp_boost_sum = sum(max(0, int(v or 0)) for v in (getattr(opp, "boosts", None) or {}).values()) if opp else 0
-        opp_moves_cnt = len(getattr(opp, "moves", None) or {}) if opp else 0
-        my_sc_cnt = len(getattr(battle, "side_conditions", None) or {})
         curr = {
             "me_sp": me.species if me else "",
             "me_hp": _hp_pct(me) if me else 0,
             "opp_sp": opp.species if opp else "",
             "opp_hp": _hp_pct(opp) if opp else 0,
-            "opp_boost_sum": opp_boost_sum,
-            "opp_moves_cnt": opp_moves_cnt,
-            "my_sc_cnt": my_sc_cnt,
         }
         prev = self._prev_snap
         self._opp_switched_last_turn = bool(
@@ -551,28 +953,12 @@ class ShowdownGame(BaseGame):
         )
         new_events: List[str] = []
         if prev is not None:
-            self._opp_turns += 1
             if curr["opp_sp"] and curr["opp_sp"] != prev["opp_sp"]:
                 new_events.append(f"Địch tung {curr['opp_sp']} ra sân!")
-                prev_fainted = any(
-                    m.fainted and m.species == prev["opp_sp"]
-                    for m in (getattr(battle, "opponent_team", None) or {}).values()
-                )
-                if not prev_fainted:
-                    self._opp_switches += 1
             elif curr["opp_sp"] == prev["opp_sp"]:
                 if curr["opp_hp"] < prev["opp_hp"]:
                     diff = prev["opp_hp"] - curr["opp_hp"]
                     new_events.append(f"{curr['opp_sp']} địch mất {diff}% HP.")
-                if (
-                    opp_boost_sum > int(prev.get("opp_boost_sum", 0))
-                    or my_sc_cnt > int(prev.get("my_sc_cnt", 0))
-                    or (
-                        opp_moves_cnt > int(prev.get("opp_moves_cnt", 0))
-                        and curr["me_hp"] >= prev["me_hp"]
-                    )
-                ):
-                    self._opp_tactical_moves += 1
 
             if curr["me_sp"] and curr["me_sp"] != prev["me_sp"]:
                 new_events.append(f"Ta đổi sang {curr['me_sp']}.")
@@ -582,11 +968,10 @@ class ShowdownGame(BaseGame):
         elif me and opp:
             new_events.append(f"Bắt đầu: {me.species} vs {opp.species}!")
 
-        if opp is not None and getattr(opp, "terastallized", False) and self._opp_tera_turn == 0:
-            self._opp_tera_turn = max(1, int(getattr(battle, "turn", 1) or 1))
-
         proto_events, self._replay_log_cursor = _extract_protocol_failure_events(
-            getattr(battle, "_replay_data", None), self._replay_log_cursor
+            getattr(battle, "_replay_data", None),
+            self._replay_log_cursor,
+            player_role=str(getattr(battle, "player_role", "") or ""),
         )
         new_events.extend(proto_events)
 
@@ -611,12 +996,12 @@ class ShowdownGame(BaseGame):
         battle: AbstractBattle,
         label_map: Dict[str, SingleBattleOrder],
         fut: asyncio.Future,
-    ) -> None:
+    ) -> int:
         with self._cond:
             if self._stopped:
                 fallback = next(iter(label_map), "")
                 POKE_LOOP.call_soon_threadsafe(_safe_set_result, fut, fallback)
-                return
+                return 0
 
             if battle.battle_tag != self._last_battle_tag:
                 self._last_battle_tag = battle.battle_tag
@@ -627,6 +1012,9 @@ class ShowdownGame(BaseGame):
                 self._opp_snap = {}
                 self._my_fainted = set()
                 self._last_chosen_action = ""
+                self._recent_chosen_actions = []
+                self._pending_rl_obs = None
+                self._battle_rl_steps = []
                 self._opp_switched_last_turn = False
                 self._win_con = ()
                 self._sack = ()
@@ -634,16 +1022,36 @@ class ShowdownGame(BaseGame):
                 self._broken_wincon_reported = set()
                 self._seen_opp_for_plan = set()
                 self._endgame_replanned = False
-                self._opp_turns = 0
-                self._opp_switches = 0
-                self._opp_tactical_moves = 0
-                self._opp_tera_turn = 0
 
             self._update_events_from_battle_unlocked(battle)
-            self._pending = (battle, label_map, fut)
+            self._pending_token += 1
+            token = self._pending_token
+            self._pending = (battle, label_map, fut, token)
+            self._pending_fallback_action = next(iter(label_map), "")
             self._current_battle = battle
             self._state_version += 1
             self._cond.notify_all()
+            return token
+
+    def _expire_pending_request(self, token: int) -> str:
+        with self._cond:
+            if self._pending is not None:
+                _, label_map, _, cur_tok = _unpack_pending(self._pending)
+                if cur_tok == token:
+                    fallback = (
+                        self._pending_fallback_action
+                        if self._pending_fallback_action in label_map
+                        else next(iter(label_map), "")
+                    )
+                    self._pending = None
+                    self._timed_out_tokens.add(token)
+                    if fallback:
+                        self._last_events.append(f"Hết giờ suy nghĩ -> chọn nhanh: {fallback}")
+                        self._last_events = self._last_events[-4:]
+                    self._state_version += 1
+                    self._cond.notify_all()
+                    return fallback
+            return ""
 
     def _on_battle_finished(self, battle: AbstractBattle) -> None:
         with self._cond:
@@ -667,7 +1075,9 @@ class ShowdownGame(BaseGame):
             self._opp_snap = curr_opp
 
             proto_events, self._replay_log_cursor = _extract_protocol_failure_events(
-                getattr(battle, "_replay_data", None), self._replay_log_cursor
+                getattr(battle, "_replay_data", None),
+                self._replay_log_cursor,
+                player_role=str(getattr(battle, "player_role", "") or ""),
             )
             for ev in proto_events:
                 self._last_events.append(ev)
@@ -676,8 +1086,10 @@ class ShowdownGame(BaseGame):
             end_msg = "Kết thúc: Chiến thắng!" if won else "Kết thúc: Thất bại."
             self._finished_result = (won, summary)
             self._current_battle = battle
-            if self.post_battle_delay_sec > 0:
-                self._next_battle_after = time.monotonic() + self.post_battle_delay_sec
+            self._completed_battles += 1
+            cooldown = max(self.post_battle_delay_sec, self.ladder_cooldown_sec)
+            if cooldown > 0:
+                self._next_battle_after = time.monotonic() + cooldown
             self._last_events.append(end_msg)
             self._last_events = self._last_events[-4:]
             self._append_battle_log_unlocked(battle.turn, end_msg)
@@ -696,11 +1108,18 @@ class ShowdownGame(BaseGame):
                 battle,
                 label_map,
                 last_action=self._last_chosen_action,
+                recent_actions=tuple(getattr(self, "_recent_chosen_actions", ())),
                 opp_just_switched=getattr(self, "_opp_switched_last_turn", False),
             )
         opp_name = battle.opponent_username or "Đối thủ"
+        state_flags: List[str] = []
+        if getattr(battle, "force_switch", False):
+            state_flags.append("[BẮT BUỘC ĐỔI SAU KHI NGẤT]")
+        elif getattr(battle, "trapped", False):
+            state_flags.append("[BỊ KHÓA SÂN - KHÔNG THỂ ĐỔI]")
+        flag_suffix = (" | " + " ".join(state_flags)) if state_flags else ""
         lines: List[str] = [
-            f"Định dạng: {self.battle_format} | Lượt {battle.turn} | Đối thủ: {opp_name}"
+            f"Định dạng: {self.battle_format} | Lượt {battle.turn} | Đối thủ: {opp_name}{flag_suffix}"
         ]
 
         me = battle.active_pokemon
@@ -715,6 +1134,12 @@ class ShowdownGame(BaseGame):
             if me_item:
                 it_note = describe_item(me_item)
                 extras.append(f"Item: {me_item} ({it_note})" if it_note else f"Item: {me_item}")
+            if me_item in _CHOICE_ITEMS_SET:
+                me_last_mv = getattr(me, "last_move", None)
+                if me_last_mv is not None:
+                    last_id = getattr(me_last_mv, "id", "") or str(me_last_mv)
+                    if last_id:
+                        extras.append(f"Khóa Choice: {last_id}")
             if me.ability:
                 ab_note = describe_ability(me.ability)
                 extras.append(f"Ability: {me.ability} ({ab_note})" if ab_note else f"Ability: {me.ability}")
@@ -722,10 +1147,11 @@ class ShowdownGame(BaseGame):
             if me_eff:
                 extras.append(f"Hiệu ứng: {me_eff}")
             extra_str = f" | {', '.join(extras)}" if extras else ""
+            me_tera_tag = " [ĐÃ TERA]" if _is_mon_terastallized(me) else ""
             risk_here = defensive_risk(me, opp) if opp is not None else ""
             risk_str = f" | Nguy cơ từ hệ địch: {risk_here}" if risk_here else ""
             lines.append(
-                f"TA: {me.species} ({_fmt_types(me)}) HP {_hp_pct(me)}% | Trạng thái: {st}{boost_str}{extra_str}"
+                f"TA: {me.species} ({_fmt_types(me)}){me_tera_tag} HP {_hp_pct(me)}% | Trạng thái: {st}{boost_str}{extra_str}"
             )
             lines.append(f"  {fmt_stats_brief(me, is_own=True)}{risk_str}")
 
@@ -752,9 +1178,27 @@ class ShowdownGame(BaseGame):
                 oitem_str = ""
             opp_eff = _fmt_active_effects(opp)
             oeff_str = f" | Hiệu ứng: {opp_eff}" if opp_eff else ""
-            revealed = ", ".join(opp.moves.keys()) if opp.moves else "chưa rõ"
+            opp_moves_dict = getattr(opp, "moves", None) or {}
+            rev_parts: List[str] = []
+            for mid, omv in opp_moves_dict.items():
+                cur_pp = getattr(omv, "current_pp", None)
+                max_pp = getattr(omv, "max_pp", None)
+                if cur_pp is not None and max_pp:
+                    rev_parts.append(f"{mid} ({cur_pp}/{max_pp})")
+                else:
+                    rev_parts.append(str(mid))
+            revealed = ", ".join(rev_parts) if rev_parts else "chưa rõ"
+            opp_last_mv = getattr(opp, "last_move", None)
+            last_mv_str = ""
+            if opp_last_mv is not None:
+                opp_last_id = getattr(opp_last_mv, "id", "") or str(opp_last_mv)
+                if opp_last_id:
+                    lock_tag = " [KHÓA CHOICE!]" if opp_item in _CHOICE_ITEMS_SET else ""
+                    last_mv_str = f" | Vừa dùng: {opp_last_id}{lock_tag}"
+            opp_tera_tag = " [ĐÃ TERA]" if _is_mon_terastallized(opp) else ""
             lines.append(
-                f"ĐỊCH: {opp.species} ({_fmt_types(opp)}) HP {_hp_pct(opp)}% | Trạng thái: {ost}{oboost_str}{oab_str}{oitem_str}{oeff_str} | Chiêu đã lộ: {revealed}"
+                f"ĐỊCH: {opp.species} ({_fmt_types(opp)}){opp_tera_tag} HP {_hp_pct(opp)}% | Trạng thái: {ost}"
+                f"{oboost_str}{oab_str}{oitem_str}{oeff_str} | Chiêu đã lộ: {revealed}{last_mv_str}"
             )
             lines.append(f"  {fmt_stats_brief(opp, is_own=False)}")
         else:
@@ -823,12 +1267,20 @@ class ShowdownGame(BaseGame):
                 mon_ab = _norm_id(getattr(mon, "ability", None))
                 if mon_ab:
                     details.append(f"Ab: {mon_ab}")
+                mon_tera = getattr(mon, "tera_type", None)
+                if mon_tera is not None and (
+                    "gen9" in self.battle_format.lower() or getattr(battle, "can_tera", False)
+                ):
+                    details.append(f"Tera: {mon_tera.name}")
                 risk = defensive_risk(mon, opp)
                 if risk:
                     details.append(risk)
                 best = best_move_summary(mon, opp)
                 if best:
                     details.append(best)
+                util_tag = _fmt_bench_utility_tags(mon)
+                if util_tag:
+                    details.append(util_tag)
                 meta_str = f" [{'; '.join(details)}]" if details else ""
                 switch_parts.append(f"{mon.species} {hp_txt} ({_fmt_types(mon)}){meta_str}")
 
@@ -849,11 +1301,15 @@ class ShowdownGame(BaseGame):
             fnt_suffix = f" | Đã ngất: {', '.join(fainted_own)}" if fainted_own else ""
             lines.append(header + body + fnt_suffix)
 
+        opp_expected = max(len(battle.opponent_team or {}), total_own)
+        if total_own >= 4:
+            opp_expected = max(6, opp_expected)
         scouting = format_scouting_sheet(
             battle.opponent_team,
             opp,
             me,
             randbats="randombattle" in self.battle_format.lower(),
+            expected_total=opp_expected if opp_expected > 0 else None,
         )
         if scouting:
             lines.append(scouting)
@@ -864,14 +1320,18 @@ class ShowdownGame(BaseGame):
                 lines.append(role_sheet)
 
         field_bits: List[str] = []
-        if battle.weather:
-            field_bits.append("Thời tiết: " + ", ".join(w.name for w in battle.weather))
-        if battle.fields:
-            field_bits.append("Sân: " + ", ".join(f.name for f in battle.fields))
-        if battle.side_conditions:
-            field_bits.append("Bẫy ta: " + ", ".join(s.name for s in battle.side_conditions))
-        if battle.opponent_side_conditions:
-            field_bits.append("Bẫy địch: " + ", ".join(s.name for s in battle.opponent_side_conditions))
+        w_str = _fmt_timed_conditions(battle.weather, getattr(battle, "turn", 0))
+        if w_str:
+            field_bits.append("Thời tiết: " + w_str)
+        f_str = _fmt_timed_conditions(battle.fields, getattr(battle, "turn", 0))
+        if f_str:
+            field_bits.append("Sân: " + f_str)
+        own_sc_str = _fmt_side_conditions(battle.side_conditions, getattr(battle, "turn", 0))
+        if own_sc_str:
+            field_bits.append("Bẫy ta: " + own_sc_str)
+        opp_sc_str = _fmt_side_conditions(battle.opponent_side_conditions, getattr(battle, "turn", 0))
+        if opp_sc_str:
+            field_bits.append("Bẫy địch: " + opp_sc_str)
         if field_bits:
             lines.append(" | ".join(field_bits))
 
@@ -889,10 +1349,23 @@ class ShowdownGame(BaseGame):
             if getattr(battle, "can_tera", False):
                 tera_type = me.tera_type.name if me.tera_type else "?"
                 gimmick_avail.append(f"Terastallize {tera_type} (+tera)")
-            if gimmick_avail:
-                lines.append("Kỹ năng đặc biệt khả dụng: " + ", ".join(gimmick_avail))
-            else:
-                lines.append("Kỹ năng đặc biệt khả dụng: Không")
+            gimmick_line = (
+                "Kỹ năng đặc biệt khả dụng: " + ", ".join(gimmick_avail)
+                if gimmick_avail
+                else "Kỹ năng đặc biệt khả dụng: Không"
+            )
+            opp_used_tera = bool(getattr(battle, "opponent_used_tera", False)) or any(
+                _is_mon_terastallized(m) for m in (getattr(battle, "opponent_team", None) or {}).values()
+            )
+            if (
+                "gen9" in self.battle_format.lower()
+                or getattr(battle, "can_tera", False)
+                or getattr(battle, "used_tera", False)
+                or opp_used_tera
+            ):
+                opp_tera_status = "ĐÃ DÙNG" if opp_used_tera else "CHƯA DÙNG (còn bài tẩy)"
+                gimmick_line += f" | Địch Tera: {opp_tera_status}"
+            lines.append(gimmick_line)
 
         return "\n".join(lines)
 
@@ -948,55 +1421,72 @@ class ShowdownGame(BaseGame):
         return (False, "")
 
     def battle_telemetry(self) -> Dict[str, Any]:
-        """Return deterministic end-of-battle opponent telemetry for team_profiles."""
+        """Return deterministic end-of-battle HP margin and Deep RL trajectory telemetry."""
         with self._lock:
             battle = self._current_battle
-            archetype = (
-                classify_opponent_archetype(
-                    getattr(battle, "opponent_team", None),
-                    getattr(battle, "opponent_side_conditions", None),
-                )
-                if battle is not None
-                else "balanced"
+            opp_team_vals = list((getattr(battle, "opponent_team", None) or {}).values()) if battle is not None else []
+            own_team_vals = list((getattr(battle, "team", None) or {}).values()) if battle is not None else []
+            own_avg_hp = (
+                sum(0.0 if m.fainted else _hp_pct(m) for m in own_team_vals) / max(1, len(own_team_vals))
+                if own_team_vals
+                else 0.0
             )
+            opp_avg_hp = (
+                sum(0.0 if m.fainted else _hp_pct(m) for m in opp_team_vals) / max(1, len(opp_team_vals))
+                if opp_team_vals
+                else 0.0
+            )
+            hp_margin = max(-1.0, min(1.0, (own_avg_hp - opp_avg_hp) / 100.0)) if battle is not None else 0.0
             return {
-                "archetype": archetype,
-                "opp_turns": self._opp_turns,
-                "opp_switches": self._opp_switches,
-                "opp_tactical_moves": self._opp_tactical_moves,
-                "tera_turn": self._opp_tera_turn,
+                "hp_margin": round(hp_margin, 4),
+                "rl_trajectory": list(getattr(self, "_battle_rl_steps", []) or []),
             }
 
     def observe(self) -> Observation:
         with self._cond:
-            if not self._stopped and self._pending is None and self._finished_result is None:
+            if (
+                not self._stopped
+                and not getattr(self, "_fatal_error", "")
+                and self._pending is None
+                and self._finished_result is None
+            ):
                 self._cond.wait(timeout=self.request_timeout)
 
             if self._finished_result is not None and self._pending is None:
                 return Observation(text=self._finished_result[1], legal_actions=[], done=True)
 
             if self._pending is not None:
-                battle, label_map, _ = self._pending
+                battle, label_map, _, token = _unpack_pending(self._pending)
+                self._last_observed_token = token
                 needs_replan, replan_reason = self._detect_replan_trigger_unlocked(battle)
+                nn_pol = getattr(self, "_nn_policy", None)
                 report = analyze_battle_tactics(
                     battle,
                     label_map,
                     last_action=self._last_chosen_action,
+                    recent_actions=tuple(getattr(self, "_recent_chosen_actions", ())),
                     win_con=self._win_con,
                     sack=self._sack,
                     opp_just_switched=getattr(self, "_opp_switched_last_turn", False),
+                    nn_policy=nn_pol,
                 )
+                if nn_pol is not None and report.action_features:
+                    ordered_acts = [c.label for c in report.scored_actions if c.label in report.action_features]
+                    self._pending_rl_obs = (
+                        ordered_acts,
+                        dict(report.action_features),
+                        dict(report.base_scores or {}),
+                    )
+                else:
+                    self._pending_rl_obs = None
+                if report.recommended_action and report.recommended_action in label_map:
+                    self._pending_fallback_action = report.recommended_action
                 text = self._format_battle(
                     battle,
                     label_map,
                     tactical_report=report,
                     needs_replan=needs_replan,
                 )
-                opp_arch = classify_opponent_archetype(
-                    getattr(battle, "opponent_team", None),
-                    getattr(battle, "opponent_side_conditions", None),
-                )
-                sit_tags = detect_situation_tags(battle, needs_replan=needs_replan)
                 return Observation(
                     text=text,
                     legal_actions=report.filtered_legal_actions,
@@ -1008,15 +1498,20 @@ class ShowdownGame(BaseGame):
                         "think_reason": report.think_reason,
                         "needs_replan": needs_replan,
                         "replan_reason": replan_reason,
-                        "situation_tags": sit_tags,
-                        "opp_archetype": opp_arch,
                         "masked_actions": [m[0] for m in report.masked_actions],
                         "recommended_action": report.recommended_action,
+                        "fast_path_action": report.fast_path_action,
+                        "nn_value": report.nn_value,
                     },
                 )
 
+            wait_txt = (
+                "Đang tìm trận Rank Pokémon Showdown..."
+                if getattr(self, "opponent_mode", "") == "ladder"
+                else "Đang chờ trận đấu/đối thủ..."
+            )
             return Observation(
-                text="Đang chờ trận đấu/đối thủ...",
+                text=wait_txt,
                 legal_actions=[],
                 info={"waiting": True},
             )
@@ -1026,20 +1521,55 @@ class ShowdownGame(BaseGame):
             if self._pending is None:
                 return self.observe()
 
-            battle, label_map, fut = self._pending
+            battle, label_map, fut, token = _unpack_pending(self._pending)
+            last_obs_tok = getattr(self, "_last_observed_token", 0)
+            if last_obs_tok and token and token != last_obs_tok:
+                # Pending turn changed (e.g., Turn Timer already resolved the old turn); re-observe cleanly.
+                return self.observe()
             self._pending = None
             chosen = action if action in label_map else next(iter(label_map))
+            rl_obs = getattr(self, "_pending_rl_obs", None)
+            self._pending_rl_obs = None
+            if rl_obs is not None:
+                rl_acts, rl_feats, rl_bases = rl_obs
+                if chosen in rl_acts and len(rl_acts) > 1:
+                    rl_steps = getattr(self, "_battle_rl_steps", None)
+                    if rl_steps is None:
+                        rl_steps = []
+                        self._battle_rl_steps = rl_steps
+                    rl_steps.append(
+                        {
+                            "features": [rl_feats[a] for a in rl_acts],
+                            "base_scores": [float(rl_bases.get(a, 0.0) or 0.0) for a in rl_acts],
+                            "chosen_idx": rl_acts.index(chosen),
+                        }
+                    )
             is_forced_switch = bool(getattr(battle, "force_switch", False)) or not any(
                 k.startswith("move:") for k in label_map
             )
-            self._last_chosen_action = "" if (chosen.startswith("switch:") and is_forced_switch) else chosen
+            if chosen.startswith("switch:") and is_forced_switch:
+                self._last_chosen_action = ""
+            else:
+                self._last_chosen_action = chosen
+                recent_list = getattr(self, "_recent_chosen_actions", None)
+                if recent_list is None:
+                    recent_list = []
+                    self._recent_chosen_actions = recent_list
+                recent_list.append(chosen)
+                if len(recent_list) > 8:
+                    del recent_list[:-8]
             self._last_events.append(f"Ta chọn: {chosen}")
             self._last_events = self._last_events[-4:]
             self._state_version += 1
             POKE_LOOP.call_soon_threadsafe(_safe_set_result, fut, chosen)
 
             deadline = time.monotonic() + 60.0
-            while not self._stopped and self._pending is None and self._finished_result is None:
+            while (
+                not self._stopped
+                and not getattr(self, "_fatal_error", "")
+                and self._pending is None
+                and self._finished_result is None
+            ):
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
@@ -1060,11 +1590,16 @@ class ShowdownGame(BaseGame):
         with self._lock:
             battle = self._current_battle
             if battle is None:
+                hint = (
+                    f"Đang tìm trận Rank Pokémon Showdown ({self.battle_format})..."
+                    if self.opponent_mode == "ladder"
+                    else f"Đang chờ trận Pokémon Showdown ({self.battle_format} vs {self.opponent_mode})..."
+                )
                 return {
                     "battle_id": "",
                     "player_side": "p1",
                     "lines": [],
-                    "status_hint": f"Đang chờ trận Pokémon Showdown ({self.battle_format} vs {self.opponent_mode})...",
+                    "status_hint": hint,
                 }
 
             raw_msgs = list(getattr(battle, "_replay_data", None) or ())
@@ -1074,6 +1609,8 @@ class ShowdownGame(BaseGame):
                     continue
                 line = "|".join(str(x) for x in msg)
                 if not line or line.startswith("|init|") or line.startswith("|title|"):
+                    continue
+                if self.opponent_mode == "ladder" and _is_chat_protocol_line(line):
                     continue
                 lines.append(line)
 
@@ -1107,6 +1644,7 @@ class ShowdownGame(BaseGame):
             self._my_fainted = set()
             self._prev_snap = None
             self._last_chosen_action = ""
+            self._recent_chosen_actions = []
             self._opp_switched_last_turn = False
             self._win_con = ()
             self._sack = ()
@@ -1114,10 +1652,8 @@ class ShowdownGame(BaseGame):
             self._broken_wincon_reported = set()
             self._seen_opp_for_plan = set()
             self._endgame_replanned = False
-            self._opp_turns = 0
-            self._opp_switches = 0
-            self._opp_tactical_moves = 0
-            self._opp_tera_turn = 0
+            self._pending_rl_obs = None
+            self._battle_rl_steps = []
             self._state_version += 1
         return self.observe()
 
@@ -1226,11 +1762,14 @@ class ShowdownGame(BaseGame):
         with self._cond:
             self._stopped = True
             if self._pending is not None:
-                _, label_map, fut = self._pending
+                _, label_map, fut, _ = _unpack_pending(self._pending)
                 self._pending = None
                 POKE_LOOP.call_soon_threadsafe(_safe_set_result, fut, next(iter(label_map), ""))
+            task = getattr(self, "_battle_task", None)
             self._cond.notify_all()
 
+        if task is not None and not task.done():
+            POKE_LOOP.call_soon_threadsafe(task.cancel)
         if self._bg_future is not None and not self._bg_future.done():
             self._bg_future.cancel()
 

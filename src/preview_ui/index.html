@@ -9,23 +9,22 @@
 <body>
   <main class="broadcast-stage" id="broadcast-stage" data-mood="idle" data-status="PLAYING">
     <div class="broadcast-body">
-      <!-- Left (~78%): Pure Original Pokémon Showdown Battle Viewport -->
+      <!-- Left (~80%): Pure Original Pokémon Showdown Viewport + Lower-Third Commentary -->
       <section class="game-column" id="game-column">
-        <iframe
-          id="showdown-frame"
-          src="/showdown-stage"
-          title="Pokémon Showdown Live Battle"
-          allow="autoplay"
-        ></iframe>
-        <img
-          id="game-feed"
-          src="/game.mjpg"
-          alt="Pokémon Battle Fallback"
-        />
-      </section>
+        <div class="game-viewport" id="game-viewport">
+          <iframe
+            id="showdown-frame"
+            src="/showdown-stage"
+            title="Pokémon Showdown Live Battle"
+            allow="autoplay"
+          ></iframe>
+          <img
+            id="game-feed"
+            src="/game.mjpg"
+            alt="Pokémon Battle Fallback"
+          />
+        </div>
 
-      <!-- Right (~22%): Compact Speech Bubble + Reactive Aria PNGTuber -->
-      <aside class="vtuber-column" id="vtuber-column">
         <div class="speech-zone">
           <div class="speech-bubble" id="speech-bubble">
             <div class="speech-header">
@@ -34,14 +33,22 @@
                 <div class="brainwave" id="brainwave" aria-hidden="true">
                   <span></span><span></span><span></span><span></span><span></span>
                 </div>
-                <span class="action-pill" id="action-pill">SẴN SÀNG</span>
+                <span class="action-pill" id="action-pill">READY</span>
               </div>
             </div>
             <div class="speech-text" id="subtitle-text">
-              Hé lô mấy ông, bổn AI 9000 IQ lên sóng rồi đây, nay vào Showdown gáy ez cho cả nhà xem!
+              Live on air everyone! Let's jump into Showdown and see what our opponents bring today.
             </div>
+            <div class="speech-sub-vi" id="subtitle-vi-text"></div>
           </div>
-          <div class="speech-tail" aria-hidden="true"></div>
+        </div>
+      </section>
+
+      <!-- Right (~20%): Large Reactive Aria PNGTuber Column -->
+      <aside class="vtuber-column" id="vtuber-column">
+        <div class="vtuber-status-card" id="vtuber-status-card">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span class="live-label" id="vtuber-status-label">ARIA • LIVE</span>
         </div>
 
         <div class="vtuber-stage" id="vtuber-stage">

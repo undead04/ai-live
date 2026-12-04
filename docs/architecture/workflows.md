@@ -12,60 +12,63 @@ Mỗi khi đến lượt của AI trên Pokémon Showdown, mọi thứ diễn ra
 sequenceDiagram
     autonumber
     participant SD as Pokémon Showdown (:8000)
-    participant SG as ShowdownGame + Tầng 1<br/>(tactical_engine.py)
-    participant AG as GameAgent + KB<br/>(agent.py / knowledge.py)
+    participant SG as ShowdownGame + Tầng 1 + DL<br/>(tactical_engine.py / tactical_nn.py)
+    participant AG as GameAgent + Stats<br/>(agent.py / knowledge.py)
     participant LLM as Colab GPU / vLLM<br/>(Qwen3.5-9B / 4B)
-    participant UI as StreamRenderer 30fps<br/>(Preview :8080 / YouTube)
+    participant UI as StreamRenderer & Preview<br/>(Preview :8080 / YouTube)
 
     SD->>SG: Gửi trạng thái trận & valid_orders
-    Note over SG: Tầng 1 (Python, <5ms):<br/>1. Lọc chiêu 0% / no-op (Soft Masking) + an toàn Move('recharge')<br/>2. Tính % HP, OHKO/2HKO (+mega/+zmove/+tera), Hazard, Trick Room/Tailwind<br/>3. Dự báo 2 lượt (B2) + giữ win_con + xuất recommended_action<br/>4. Kiểm tra 3 biến cố Re-plan & should_think
-    SG-->>UI: get_frame() luôn trả ảnh ngay (không chờ AI)
-    SG->>AG: Observation(text gọn, legal_actions, needs_replan, should_think, recommended_action)
-    AG->>AG: Ghim team_plan + lấy tối đa 4 kinh nghiệm (FTS5)
-    AG->>LLM: POST /chat (Fast hoặc Structured JSON CoT)
-    LLM-->>AG: Trả JSON {action, thought, team_plan?, analysis?}
-    AG->>AG: Validate (tối đa 2 retry) + khóa team_plan + fallback recommended_action
+    Note over SG: Tầng 1 + Residual NN (Python, <5ms):<br/>1. Lọc chiêu 0% / no-op (Soft Masking) + an toàn Move('recharge')<br/>2. Tính % HP, OHKO/2HKO (+mega/+zmove/+tera), Hazard, Trick Room/Tailwind<br/>3. Dự báo 2 lượt (B2) + Residual NN (38 features -> nn_delta + V(s))<br/>4. Xuất recommended_action, fast_path_action, needs_replan & should_think
+    SG-->>UI: get_frame() / protocol luôn trả ngay (không chờ AI)
+    SG->>AG: Observation(text gọn, legal_actions, fast_path_action, should_think)
+    alt --no-llm hoặc fast_path_action rõ ràng
+        Note over AG: Chốt ngay trong <1ms (RL-NEURAL / RL-FAST / TACTICAL-FAST)
+    else Lượt bước ngoặt hoặc chưa có team_plan
+        AG->>LLM: POST /chat (Stream 1: Decision JSON)
+        LLM-->>AG: Trả JSON {action, reason, team_plan?, analysis?}
+        AG->>AG: Validate (tối đa 2 retry) + khóa team_plan + fallback recommended_action
+    end
     AG->>SG: Trả action + đồng bộ set_tactical_context(win_con, sack)
     SG->>SD: Gửi lệnh chọn chiêu / đổi Pokémon
-    AG-->>UI: Cập nhật thought bubble, nhịp phụ đề & đồng bộ viewer_busy
+    AG-->>UI: Stream 2 commentate() bất đồng bộ -> Aria thought, subtitle_vi (.srt), mood
 ```
 
 ### Giải thích dễ hiểu từng bước
 1. **Showdown gửi tình huống**: `poke-env` nhận danh sách lệnh hợp lệ (`valid_orders`), bao gồm chiêu thường, `+mega`, `+zmove`, `+tera` và các Pokémon dự bị `switch:`.
-2. **Tầng 1 (Python) tính toán trước khi hỏi AI (Hybrid + Cách B2)**:
+2. **Tầng 1 + Deep RL tính toán trước (`tactical_engine.py` + `tactical_nn.py`)**:
    - **Chặn chiêu vô hiệu**: Nếu đối thủ có *Levitate* (miễn Ground), *Soundproof* (miễn âm thanh), hệ *Ground* (miễn *Thunder Wave*), hoặc sân đã có sẵn *Stealth Rock* → Python **ẩn luôn** chiêu đó khỏi `LEGAL_ACTIONS` để AI không thể chọn nhầm.
    - **Ước lượng sát thương (`% HP`) & Dự báo 2 lượt (Cách B2)**: Tính sẵn đòn nào `CHẮC CHẮN OHKO`, `2HKO`, kiểm tra xem trong đội dự bị đã lộ của địch có con nào vào đỡ dễ (`<= 25%`) và đe doạ ngược (`>= 45%`) không, kèm thắng/thua kèo 2HKO theo tốc độ.
-   - **Bảo vệ Win-Con & chống đổi vòng tròn**: Trừ điểm nặng nếu AI định đổi `win_con` ra chịu đòn nặng (`>= 35% HP`), hoặc đổi Pokémon 2 lượt liên tiếp vô nghĩa.
-   - **Event-Triggered Re-plan (Cách A)**: `team_plan` được lập ở lượt 1 và **khóa mặc định**; `ShowdownGame` chỉ mở khóa `needs_replan=True` khi xảy ra 1 trong 3 biến cố: *(1)* `win_con` ngất / dưới 20% HP, *(2)* địch lộ con mới khắc chế `win_con`, *(3)* chuyển sang Endgame (`turn >= 8` và còn `<= 2` con).
-   - **Quyết định có cần suy nghĩ sâu không (`should_think`)**: Chỉ bật khi thực sự có bước ngoặt (Top 1 là Z-Move/Tera, kịch bản B2 có con đỡ bài, 2 phương án khác loại sát điểm nhau, nguy cơ bị OHKO, hoặc Endgame).
-3. **Tầng 2 (`GameAgent`) hỏi LLM & Validate + Retry**:
-   - Ghim `KẾ HOẠCH ĐỘI HÌNH (TEAM PLAN - ĐÃ KHÓA)` vào đầu prompt cùng `history[-8:]`, trạng thái `Dự bị đội ta (còn X/6 sống)` (đủ Status/Item/Ability), `SỔ TRINH SÁT ĐỊCH` đã nén (`[NGẤT]` cho con đã hạ gục), và `session_turns[-2:]` dạng siêu gọn (`Lượt N: chọn <action>` + `thought`) — không nhồi `current_subgoal` vào prompt.
-   - Yêu cầu LLM xuất `"action"` và `"thought"` lên đầu JSON trước `"analysis"` (khi `enable_thinking=True`) để tránh cắt cụt; nếu `action` sai, `thought` rỗng/dính CJK hoặc thiếu `team_plan` lúc Re-plan, tự động retry tối đa 2 lần (`retry_count`, `validation_errors`) trước khi fallback về `recommended_action` Tầng 1.
+   - **Bảo vệ Win-Con & chống đổi vòng tròn**: Trừ điểm nặng nếu AI định đổi `win_con` ra chịu đòn nặng (`>= 35% HP`), hoặc đổi Pokémon 2 lượt liên tiếp / lặp stall (`Wish`/`Protect`/`Recover`) vô nghĩa.
+   - **Residual Policy-Value (khi bật `--use-nn`)**: Trích 38 đặc trưng mỗi nước đi hợp lệ để mạng Actor-Critic PyTorch (`TacticalNeuralPolicy`, `hidden_dim=96`) cộng phần bù `nn_delta` trong `[-45, +45]` lên `base_score` cố định của Tầng 1 và đánh giá thế cờ `nn_value = V(s) ∈ [-1, 1]`.
+   - **Event-Triggered Re-plan & 7-Rule Smart Router**: `team_plan` được lập ở lượt 1 và **khóa mặc định**; `ShowdownGame` chỉ mở khóa `needs_replan=True` khi xảy ra 1 trong 3 biến cố: *(1)* `win_con` ngất / dưới 20% HP, *(2)* địch lộ con mới khắc chế `win_con`, *(3)* chuyển sang Endgame (`turn >= 8` và còn `<= 2` con). Các lượt `move:` rõ ràng (`fast_path_action`) chạy thẳng `< 1 ms`; lượt bước ngoặt (switch, Tera/Z-Move, B2, Wall/Setup, kèo sát nút, hoặc `DL Critic V(s) < -0.35`) đẩy qua LLM.
+3. **Tầng 2 (`GameAgent`) — Dual-Stream Decision & VTuber Commentary**:
+   - **Stream 1 (`decide()`)**: Ghim `KẾ HOẠCH ĐỘI HÌNH (TEAM PLAN - ĐÃ KHÓA)` vào đầu prompt cùng `history[-8:]`, trạng thái `Dự bị đội ta (còn X/6 sống)`, `SỔ TRINH SÁT ĐỊCH` đã nén, và `Observation.text` + `LEGAL_ACTIONS`. Yêu cầu LLM trả JSON đặt `"action"` và `"reason"` lên đầu (kèm `"analysis"` khi `enable_thinking=True`); lỗi tự động retry tối đa 2 lần trước khi fallback về `recommended_action` Tầng 1.
+   - **Stream 2 (`commentate()`)**: Chạy ở thread riêng sau khi có nước đi, tạo thoại VTuber tiếng Anh (`thought`), phụ đề tiếng Việt (`subtitle_vi` ghi vào `.srt`) và `mood` (`idle`, `thinking`, `hype`, `panic`, `smug`, `salty`, `ko`); khi bật `--no-llm`, lấy câu thoại offline từ `SpeechPacer`.
 4. **An toàn tuyệt đối & Đồng bộ ngữ cảnh**:
    - Kết quả từ LLM luôn được chuẩn hóa (`_match_legal_action`) đối chiếu `legal_actions`; `ShowdownGame.step()` không phạt switch-loop sau forced-switch.
-   - Sau khi `decide()` xong, `main.py` / `eval_battles.py` gọi `game.set_tactical_context(...)` để đưa danh sách `win_con`, `sack` mới nhất xuống cho Tầng 1 bảo vệ ở lượt kế tiếp mà không tạo phụ thuộc `poke-env`.
+   - Sau khi quyết định xong, `main.py` / `eval_battles.py` gọi `game.set_tactical_context(...)` để đưa danh sách `win_con`, `sack` mới nhất xuống cho Tầng 1 bảo vệ ở lượt kế tiếp mà không tạo phụ thuộc `poke-env`.
 
 ---
 
-## 2. Workflow một trận đấu & Tự học (Battle & Self-Learning Lifecycle)
+## 2. Workflow một trận đấu & Tự học Deep RL (Battle & RL Lifecycle)
 
 ```mermaid
 flowchart LR
-    A["Trận mới (battle_tag mới)"] -->|"start_episode()"| B["Reset trí nhớ ngắn hạn<br/>(team_plan_history, session_turns, history)"]
-    B --> C["Đấu từng lượt<br/>(lọc KB theo situation_tags + team_profiles)"]
-    C -->|"obs.done == True"| D["Cuối trận: Plan-Outcome Reflection<br/>Đọc team_plan_history + battle_log -> 2 bài học gắn tag"]
-    D --> E{"Bộ lọc 5 lớp<br/>_is_type_chart_claim()<br/>_is_garbage_lesson() + _contains_pokemon_species()"}
-    E -->|"Rác / Chữ Hán / Tên loài / Khắc hệ"| F["Bỏ qua"]
-    E -->|"Hợp lệ"| G{"Kết quả trận?"}
-    G -->|"THẮNG"| H["Lưu vào rules (theo tag)<br/>+ promote pending_lessons<br/>+ cộng điểm (+0.5) & cập nhật team_profiles"]
-    G -->|"THUA"| I["Đưa vào pending_lessons (theo tag)<br/>+ trừ điểm (-0.5) & cập nhật team_profiles"]
+    A["Trận mới (battle_tag mới)"] -->|"start_episode()"| B["Reset trí nhớ ngắn hạn<br/>(team_plan, session_turns, history)"]
+    B --> C["Đấu từng lượt<br/>(Smart Router + lưu rl_trajectory)"]
+    C -->|"obs.done == True"| D["Cuối trận: BattleStatsStore<br/>Ghi W/L vào saves/knowledge.db"]
+    D --> E{"Bật --rl-train?"}
+    E -->|"Không"| F["Xong trận & reset()"]
+    E -->|"Có"| G["TacticalNeuralPolicy.record_episode()<br/>(Discounted Return + Replay Buffer)"]
+    G --> H{"Win-Rate cửa sổ 20 trận<br/>tụt > 15% so với BestWR?"}
+    H -->|"Không"| I["PPO-Clip update & lưu saves/tactical_nn.pt"]
+    H -->|"Có"| J["Auto-Rollback về best_state_dict"]
 ```
 
 **Ý nghĩa thực tế của cơ chế này:**
-- **1 trận = 1 session độc lập**: Hết trận là xóa trí nhớ ngắn hạn (`team_plan`, `team_plan_history`, `session_turns`, `history`), không bị lẫn Pokémon của trận trước.
-- **Học từ `team_plan` + Gắn nhãn tình huống**: Reflection cuối trận nhìn cả chuỗi `team_plan_history` (`v1 -> v2...`) để đánh giá cách chọn `win_con` và xoay bài, gắn nhãn (`team_plan`, `hazard`, `setup`, `choice`, `stall`, `endgame`) để lấy đúng lúc cần.
-- **Thua không dạy bậy & Chặn tên loài riêng**: Bài học trận thua nằm chờ ở `pending_lessons`; mọi bài học nhắc tên loài Pokémon cụ thể, chữ rác, hay bảng khắc hệ đều bị loại trước khi vào SQLite.
-- **`Team Profile` bằng số liệu**: Thống kê hành vi địch (tỷ lệ đổi, setup/status, Tera) theo kiểu đội hình (`setup_offense`, `hazard_stall`, `choice_pivot`, `balanced`) trong bảng `team_profiles`.
+- **1 trận = 1 session độc lập**: Hết trận là xóa trí nhớ ngắn hạn (`team_plan`, `session_turns`, `history`), không bị lẫn Pokémon của trận trước.
+- **Deep RL học trên nền cố định**: Trong suốt trận (kể cả khi LLM ra quyết định ở lượt bước ngoặt), `ShowdownGame` ghi lại `(features, base_scores, chosen_idx, old_log_prob)`. Cuối trận, nếu bật `--rl-train` (hoặc `--rl-only`), `TacticalNeuralPolicy` cập nhật bằng PPO-Clip trên Replay Buffer và tự rollback về `best_state_dict` nếu tỷ lệ thắng tụt ngưỡng an toàn.
+- **Thống kê trận gọn nhẹ**: `BattleStatsStore` (`saves/knowledge.db`) chỉ lưu kết quả thắng/thua/tổng trận để hiển thị HUD và theo dõi tiến độ.
 
 ---
 
@@ -96,8 +99,8 @@ Trước khi tin tưởng một thay đổi mới về prompt, Tầng 1 hay mode
 ```mermaid
 flowchart LR
     T1["1. Chạy Unit & E2E Tests<br/>(tests/test_*.py)"] -->|"PASS"| T2["2. Trace-Verify nhanh 2 trận<br/>(eval_battles.py --battles 2 --verify)"]
-    T2 -->|"9/9 DoD gates PASS"| T3["3. Full Eval 20 trận<br/>(eval_battles.py --battles 20 --verify)"]
-    T3 -->|"Đo Win-Rate, Latency, KB"| T4["4. Kiểm tra độc lập<br/>(verify_agent.py --trace ... --db ...)"]
+    T2 -->|"8/8 DoD gates PASS"| T3["3. Full Eval 20 trận<br/>(eval_battles.py --battles 20 --verify)"]
+    T3 -->|"Đo Win-Rate, Latency, Fallback"| T4["4. Kiểm tra độc lập<br/>(verify_agent.py --trace ...)"]
 ```
 
-Chi tiết ngưỡng 9 cổng kiểm tra DoD xem tại [dod-ai-agent.md](dod-ai-agent.md).
+Chi tiết ngưỡng 8 cổng kiểm tra DoD xem tại [dod-ai-agent.md](dod-ai-agent.md).

@@ -155,18 +155,16 @@ class VLLMOpenAIClient(BaseLLMClient):
 
         lower_id = target_model.lower()
         supports_thinking = ("qwen3.5" in lower_id) or ("thinking" in lower_id)
-        effective_thinking = bool(enable_thinking and supports_thinking)
 
-        thinking_budget = int(os.getenv("THINKING_MAX_TOKENS", "480"))
         payload: Dict[str, Any] = {
             "model": target_model,
             "messages": messages,
-            "max_tokens": max(max_tokens, thinking_budget) if effective_thinking else max_tokens,
+            "max_tokens": max_tokens,
             "temperature": 0.4,
         }
         if supports_thinking:
-            payload["chat_template_kwargs"] = {"enable_thinking": effective_thinking}
-        if json_mode and not effective_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         sess = self._get_session()
@@ -180,41 +178,19 @@ class VLLMOpenAIClient(BaseLLMClient):
         msg = data["choices"][0]["message"]
         raw_output = (msg.get("content") or "").strip()
 
-        # Check if reasoning_content already holds a usable JSON action before retrying
-        if not raw_output and effective_thinking:
-            reasoning_txt = str(msg.get("reasoning_content") or "")
-            parsed_reasoning = parse_json_loose(reasoning_txt) if reasoning_txt else {}
-            if parsed_reasoning.get("action"):
-                raw_output = json.dumps(parsed_reasoning, ensure_ascii=False)
-            else:
-                retry_payload = dict(payload)
-                retry_payload["max_tokens"] = max_tokens
-                retry_payload["chat_template_kwargs"] = {"enable_thinking": False}
-                if json_mode:
-                    retry_payload["response_format"] = {"type": "json_object"}
-                resp = sess.post(
-                    f"{target_url}/chat/completions",
-                    json=retry_payload,
-                    timeout=self.timeout,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                raw_output = (data["choices"][0]["message"].get("content") or "").strip()
-                effective_thinking = False
-
         usage = data.get("usage", {})
         in_tok = usage.get("prompt_tokens", "?")
         out_tok = usage.get("completion_tokens", "?")
         dt = time.perf_counter() - t0
         print(
-            f"[vLLM:{tier}|think={int(effective_thinking)}] model={target_model} "
+            f"[vLLM:{tier}|think=0] model={target_model} "
             f"in={in_tok} out={out_tok} tok in {dt:.2f}s",
             flush=True,
         )
         return LLMResult(
             text=raw_output,
             model=target_model,
-            used_thinking=effective_thinking,
+            used_thinking=False,
             usage=usage if isinstance(usage, dict) else {},
         )
 
@@ -466,11 +442,28 @@ class MockLLMClient(BaseLLMClient):
     ) -> LLMResult:
         self._calls += 1
         legal = self._extract_legal_actions(messages)
+        if not legal:
+            all_text = "\n".join(
+                _extract_text_from_content(m.get("content", "")) for m in messages
+            ).lower()
+            if '"mood"' in all_text or "7 mood" in all_text or "bình luận" in all_text:
+                payload = {
+                    "thought": random.choice(self._SAMPLE_THOUGHTS),
+                    "mood": random.choice(["idle", "thinking", "hype", "panic", "smug", "salty"]),
+                }
+                return LLMResult(
+                    text=json.dumps(payload, ensure_ascii=False),
+                    model=self.model_id,
+                    used_thinking=False,
+                    usage={"prompt_tokens": 0, "completion_tokens": 0},
+                )
         chosen = random.choice(legal) if legal else "move:Attack"
         lesson = random.choice(self._SAMPLE_LESSONS) if (self._calls % 3 == 0) else ""
+        reason = f"Chọn {chosen} vì phù hợp nhịp đấu và tối ưu trao đổi máu hiện tại."
         payload = {
-            "thought": random.choice(self._SAMPLE_THOUGHTS),
             "action": chosen,
+            "reason": reason,
+            "thought": random.choice(self._SAMPLE_THOUGHTS),
             "subgoal": f"Thực hiện {chosen} để áp đảo đối thủ.",
             "lesson": lesson,
         }

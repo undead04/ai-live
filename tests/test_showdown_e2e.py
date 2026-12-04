@@ -1,6 +1,7 @@
 """End-to-end test for ShowdownGame against a local Pokémon Showdown server."""
 
 import os
+import random
 import socket
 import sys
 import tempfile
@@ -9,7 +10,7 @@ import time
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.agent import GameAgent
-from src.knowledge import SelfLearningKnowledgeBase
+from src.knowledge import BattleStatsStore
 from src.llm import MockLLMClient
 from src.showdown_game import ShowdownGame
 
@@ -28,9 +29,9 @@ def test_showdown_full_battle() -> None:
         return
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        kb = SelfLearningKnowledgeBase(os.path.join(tmpdir, "showdown_e2e.db"))
-        game = ShowdownGame(opponent="random")
-        agent = GameAgent(llm=MockLLMClient(), knowledge_base=kb)
+        kb = BattleStatsStore(os.path.join(tmpdir, "showdown_e2e.db"))
+        game = ShowdownGame(opponent="random", username=f"AriaE2E{random.randint(100, 999)}")
+        agent = GameAgent(llm=MockLLMClient(), stats_store=kb)
         finished = 0
         checked_obs_text = False
         checked_frame = False

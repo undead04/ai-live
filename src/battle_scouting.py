@@ -147,6 +147,7 @@ def format_scouting_sheet(
     opp_active: Optional[Pokemon],
     my_active: Optional[Pokemon],
     randbats: bool = True,
+    expected_total: Optional[int] = None,
 ) -> str:
     """Format the full opponent scouting sheet with the active Pokémon listed first."""
     if not opponent_team:
@@ -160,7 +161,19 @@ def format_scouting_sheet(
         if opp_active is None or mon is not opp_active:
             ordered.append(mon)
 
-    lines = ["SỔ TRINH SÁT ĐỊCH:"]
+    if expected_total is not None and int(expected_total) > 0:
+        total = max(int(expected_total), len(mons))
+        fainted_cnt = sum(1 for m in mons if m.fainted)
+        alive_total = max(0, total - fainted_cnt)
+        unrevealed = max(0, total - len(mons))
+        if unrevealed > 0:
+            header = f"SỔ TRINH SÁT ĐỊCH: (địch còn {alive_total}/{total} sống, {unrevealed} chưa lộ)"
+        else:
+            header = f"SỔ TRINH SÁT ĐỊCH: (địch còn {alive_total}/{total} sống)"
+    else:
+        header = "SỔ TRINH SÁT ĐỊCH:"
+
+    lines = [header]
     for mon in ordered:
         is_act = opp_active is not None and mon is opp_active
         lines.append("- " + scout_line(mon, my_active, is_active=is_act, randbats=randbats))

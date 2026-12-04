@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-02
 
-**Status**: In Progress
+**Status**: Superseded (SQLite FTS5 `rules`/`pending_lessons`/`team_profiles` simplified to `BattleStatsStore` in `src/knowledge.py`; active Layer-1 role classification & `team_plan` retained)
 
 **Input**: Nâng cấp kho tri thức dài hạn (`saves/knowledge.db`) với phân loại nhãn tình huống (`team_plan`, `hazard`, `setup`, `choice`, `stall`, `endgame`, `general`), bảng thống kê `team_profiles` theo kiểu đội hình địch (`setup_offense`, `hazard_stall`, `choice_pivot`, `balanced`), bộ phân loại vai trò 6 Pokémon đội ta đối chiếu team địch khi lập/cập nhật `team_plan`, `team_plan_history` + Plan-Outcome Reflection cuối trận, và bộ lọc chống bài học dính tên loài Pokémon riêng lẻ.
 

@@ -23,7 +23,7 @@ from scripts.verify_agent import print_verify_report, verify_run  # noqa: E402
 from src.agent import GameAgent  # noqa: E402
 from src.config import StreamConfig  # noqa: E402
 from src.game import BaseGame, DummyBattleGame  # noqa: E402
-from src.knowledge import SelfLearningKnowledgeBase  # noqa: E402
+from src.knowledge import BattleStatsStore  # noqa: E402
 from src.main import _build_game, _build_llm_client  # noqa: E402
 from src.trace import AgentTraceLogger  # noqa: E402
 
@@ -67,12 +67,6 @@ def _preflight_checks(config: StreamConfig) -> bool:
     return True
 
 
-def _count_lessons(kb: SelfLearningKnowledgeBase) -> int:
-    with kb._lock:
-        row = kb._conn.execute("SELECT COUNT(*) FROM rules WHERE kind = 'lesson'").fetchone()
-    return int(row[0]) if row else 0
-
-
 def _percentile(values: List[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -81,7 +75,11 @@ def _percentile(values: List[float], pct: float) -> float:
     return ordered[idx]
 
 
-def _build_worker_game(config: StreamConfig, worker_id: int, concurrency: int) -> BaseGame:
+def _build_worker_game(
+    config: StreamConfig,
+    worker_id: int,
+    concurrency: int,
+) -> BaseGame:
     """Create an isolated game adapter instance for a single eval worker."""
     if concurrency <= 1:
         return _build_game(config)
@@ -122,27 +120,19 @@ def run_eval(args: argparse.Namespace) -> int:
     if getattr(args, "no_thinking", False):
         os.environ["ADAPTIVE_THINKING"] = "0"
         os.environ["ALWAYS_THINKING"] = "0"
-    if getattr(args, "native_thinking", False):
-        os.environ["NATIVE_THINKING"] = "1"
 
     if args.verify and not args.trace:
         args.trace = "saves/eval_trace.jsonl"
 
     os.environ.setdefault("POST_BATTLE_DELAY_SEC", "0")
     config = StreamConfig()
+
     if not _preflight_checks(config):
         return 1
 
     tracer = AgentTraceLogger(args.trace, mode="w") if args.trace else AgentTraceLogger(None)
 
-    kb = SelfLearningKnowledgeBase(config.knowledge_db_path)
-    if args.reset_kb:
-        removed = kb.clear_lessons()
-        print(f"[Init] Đã dọn {removed} bài học cũ khỏi {config.knowledge_db_path}.")
-
-    initial_rules = kb.count()
-    initial_lessons = _count_lessons(kb)
-    initial_pending = kb.count_pending()
+    kb = BattleStatsStore(config.knowledge_db_path)
 
     concurrency = max(1, min(int(getattr(args, "concurrency", 1) or 1), max(1, int(args.battles))))
     stats_lock = threading.Lock()
@@ -166,7 +156,7 @@ def run_eval(args: argparse.Namespace) -> int:
     def _run_worker(worker_id: int) -> None:
         nonlocal slots_claimed, completed, sessions_started, thinking_turns
         llm = _build_llm_client(config)
-        agent = GameAgent(llm=llm, knowledge_base=kb, game_goal=config.game_goal)
+        agent = GameAgent(llm=llm, stats_store=kb, game_goal=config.game_goal)
         game = _build_worker_game(config, worker_id, concurrency)
         try:
             while True:
@@ -194,21 +184,17 @@ def run_eval(args: argparse.Namespace) -> int:
                     log_txt = game.battle_log()
                     log_lines = len([ln for ln in log_txt.splitlines() if ln.strip()])
 
-                    prev_rules = _count_lessons(kb)
-                    prev_pending = kb.count_pending()
                     agent.learn_from_result(
                         summary,
                         won,
                         battle_log=log_txt,
-                        telemetry=game.battle_telemetry(),
                     )
+                    telem = game.battle_telemetry() or {}
                     with stats_lock:
                         need_next = slots_claimed < args.battles
                     if need_next:
                         game.reset()
 
-                    rules_now = _count_lessons(kb)
-                    pending_now = kb.count_pending()
                     dur = time.monotonic() - battle_start
                     ep_id = agent.memory.episode_id
 
@@ -232,8 +218,6 @@ def run_eval(args: argparse.Namespace) -> int:
                             "has_scouting": has_scouting,
                             "log_lines": log_lines,
                             "duration_sec": dur,
-                            "rules_after": rules_now,
-                            "pending_after": pending_now,
                         }
                         records.append(rec)
 
@@ -245,9 +229,7 @@ def run_eval(args: argparse.Namespace) -> int:
                         tag = "WIN " if won else "LOSS"
                         print(
                             f"[Battle {done_idx}/{args.battles} | W{worker_id}] {tag} | turns={turns:2d} | {dur:5.1f}s | "
-                            f"WR={wr_pct:5.1f}% ({wins_so_far}/{done_idx}) | FB={fb_pct:4.1f}% | "
-                            f"rules={rules_now} ({rules_now - prev_rules:+d}) | "
-                            f"pending={pending_now} ({pending_now - prev_pending:+d})",
+                            f"WR={wr_pct:5.1f}% ({wins_so_far}/{done_idx}) | FB={fb_pct:4.1f}%",
                             flush=True,
                         )
 
@@ -259,11 +241,9 @@ def run_eval(args: argparse.Namespace) -> int:
                         fallbacks=fallbacks,
                         has_scouting=has_scouting,
                         battle_log=log_txt,
-                        rules_lessons=rules_now,
-                        pending_lessons=pending_now,
                         duration_sec=dur,
                         battle_idx=done_idx,
-                        reflection_lessons=agent.last_reflection_lessons,
+                        hp_margin=telem.get("hp_margin"),
                     )
 
                 while time.monotonic() < deadline:
@@ -309,11 +289,8 @@ def run_eval(args: argparse.Namespace) -> int:
                         obs.legal_actions,
                         image=img,
                         enable_thinking=enable_thinking,
-                        native_thinking=config.native_thinking,
                         needs_replan=needs_replan,
                         replan_reason=replan_reason,
-                        situation_tags=obs_info.get("situation_tags"),
-                        opp_archetype=str(obs_info.get("opp_archetype") or ""),
                         fallback_action=obs_info.get("recommended_action"),
                     )
                     game.set_tactical_context(
@@ -404,9 +381,6 @@ def run_eval(args: argparse.Namespace) -> int:
     avg_chars = (sum(all_obs_chars) / len(all_obs_chars)) if all_obs_chars else 0.0
     avg_lat = (sum(all_latencies) / len(all_latencies)) if all_latencies else 0.0
     p95_lat = _percentile(all_latencies, 95.0)
-    final_rules = kb.count()
-    final_lessons = _count_lessons(kb)
-    final_pending = kb.count_pending()
 
     print("\n--- DoD / Trace Verification Checklist ---")
     completed_ok = total >= args.battles and len(worker_errors) == 0
@@ -423,34 +397,6 @@ def run_eval(args: argparse.Namespace) -> int:
     think_pct = (thinking_turns / total_turns * 100.0) if total_turns else 0.0
     print(f"[INFO] Thinking turns         : {thinking_turns}/{total_turns} ({think_pct:.1f}%)")
     print(f"[INFO] Prompt & Latency       : avg_obs={avg_chars:.0f} chars | avg_lat={avg_lat:.1f}ms | p95={p95_lat:.1f}ms")
-    print(
-        f"[INFO] KB Growth              : rules={final_rules} ({final_rules - initial_rules:+d}, "
-        f"lessons={final_lessons} [{final_lessons - initial_lessons:+d}]) | "
-        f"pending={final_pending} ({final_pending - initial_pending:+d})"
-    )
-
-    with kb._lock:
-        top_rules = kb._conn.execute(
-            "SELECT score, uses, outcome, content FROM rules WHERE kind = 'lesson' "
-            "ORDER BY score DESC, uses DESC, updated_at DESC LIMIT 10"
-        ).fetchall()
-        top_pending = kb._conn.execute(
-            "SELECT losses, content FROM pending_lessons ORDER BY losses DESC, updated_at DESC LIMIT 5"
-        ).fetchall()
-
-    print("\n--- Top Learned Rules (kind='lesson') ---")
-    if top_rules:
-        for idx, (score, uses, outcome, content) in enumerate(top_rules, 1):
-            print(f"  {idx:2d}. [score={score:.1f} | uses={uses} | {outcome}] {content}")
-    else:
-        print("  (chưa có bài học nào trong rules)")
-
-    print("\n--- Pending Lessons (chờ trận thắng xác nhận) ---")
-    if top_pending:
-        for idx, (losses, content) in enumerate(top_pending, 1):
-            print(f"  {idx:2d}. [losses={losses}] {content}")
-    else:
-        print("  (trống)")
 
     if worker_errors or total < args.battles:
         print("\n--- Worker Errors / Incomplete Run ---")
@@ -468,7 +414,6 @@ def run_eval(args: argparse.Namespace) -> int:
     if args.verify:
         report = verify_run(
             trace_path=str(args.trace),
-            db_path=config.knowledge_db_path,
             min_battles=args.battles,
             require_scouting=(config.game_backend.lower() == "showdown"),
         )
@@ -510,9 +455,8 @@ def main() -> int:
         "--db",
         type=str,
         default="saves/eval_knowledge.db",
-        help="Isolated Knowledge Base SQLite path (default: saves/eval_knowledge.db)",
+        help="Isolated BattleStatsStore SQLite path (default: saves/eval_knowledge.db)",
     )
-    parser.add_argument("--reset-kb", action="store_true", help="Clear existing lessons in --db before eval")
     parser.add_argument("--trace", type=str, default=None, help="Optional JSONL trace output path")
     parser.add_argument(
         "--timeout-per-battle",
@@ -539,11 +483,6 @@ def main() -> int:
         "--no-thinking",
         action="store_true",
         help="Disable Adaptive Thinking (ADAPTIVE_THINKING=0)",
-    )
-    parser.add_argument(
-        "--native-thinking",
-        action="store_true",
-        help="Use raw model <think> tokens instead of fast JSON Structured CoT (NATIVE_THINKING=1)",
     )
     args = parser.parse_args()
     return run_eval(args)

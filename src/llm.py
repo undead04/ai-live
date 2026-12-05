@@ -101,6 +101,7 @@ class BaseLLMClient:
         enable_thinking: bool = False,
         max_tokens: int = 256,
         tier: str = "fast",
+        output_schema: Optional[Dict[str, Any]] = None,
     ) -> LLMResult:
         raise NotImplementedError
 
@@ -114,7 +115,9 @@ class VLLMOpenAIClient(BaseLLMClient):
         model_id: str = "Qwen/Qwen3.5-4B",
         smart_base_url: str = "",
         smart_model_id: str = "Qwen/Qwen3.5-4B",
-        timeout: int = 60,
+        timeout: float = 9.0,
+        temperature: float = 0.2,
+        repetition_penalty: float = 1.02,
     ) -> None:
         import requests
 
@@ -123,6 +126,8 @@ class VLLMOpenAIClient(BaseLLMClient):
         self.smart_base_url = smart_base_url.rstrip("/") if smart_base_url else ""
         self.smart_model_id = smart_model_id or model_id
         self.timeout = timeout
+        self.temperature = temperature
+        self.repetition_penalty = repetition_penalty
         self.compute_dtype_name = "vllm"
         self.attn_impl = "vllm-paged"
         self._local = threading.local()
@@ -144,6 +149,7 @@ class VLLMOpenAIClient(BaseLLMClient):
         enable_thinking: bool = False,
         max_tokens: int = 256,
         tier: str = "fast",
+        output_schema: Optional[Dict[str, Any]] = None,
     ) -> LLMResult:
         t0 = time.perf_counter()
         if tier == "smart" and self.smart_base_url:
@@ -159,12 +165,22 @@ class VLLMOpenAIClient(BaseLLMClient):
         payload: Dict[str, Any] = {
             "model": target_model,
             "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": 0.4,
+            "max_tokens": min(max_tokens, 450),
+            "temperature": self.temperature,
+            "repetition_penalty": self.repetition_penalty,
         }
         if supports_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        if json_mode:
+        if output_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "battle_decision",
+                    "strict": True,
+                    "schema": output_schema,
+                },
+            }
+        elif json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         sess = self._get_session()
@@ -273,6 +289,7 @@ class TransformersQwenClient(BaseLLMClient):
         enable_thinking: bool = False,
         max_tokens: int = 256,
         tier: str = "fast",
+        output_schema: Optional[Dict[str, Any]] = None,
     ) -> LLMResult:
         import torch
         from qwen_vl_utils import process_vision_info
@@ -382,6 +399,7 @@ class RemoteColabClient(BaseLLMClient):
         enable_thinking: bool = False,
         max_tokens: int = 256,
         tier: str = "fast",
+        output_schema: Optional[Dict[str, Any]] = None,
     ) -> LLMResult:
         payload = {
             "messages": messages,
@@ -424,8 +442,22 @@ class MockLLMClient(BaseLLMClient):
                 continue
             text = _extract_text_from_content(msg.get("content", ""))
             for line in text.splitlines():
-                if line.strip().startswith("LEGAL_ACTIONS:"):
-                    raw = line.split(":", 1)[1]
+                stripped = line.strip()
+                if stripped.startswith("- "):
+                    parts = [part.strip() for part in stripped[2:].split("|")]
+                    if len(parts) >= 2 and re.fullmatch(r"[msa]\d+(?:_[a-z0-9_]+)?", parts[0]):
+                        return [parts[0]]
+                if stripped.startswith("Action IDs hợp lệ:"):
+                    raw = stripped.split(":", 1)[1]
+                    actions = [
+                        part.split("=", 1)[0].strip()
+                        for part in raw.split("|")
+                        if "=" in part
+                    ]
+                    if actions:
+                        return actions
+                if stripped.startswith("LEGAL_ACTIONS:"):
+                    raw = stripped.split(":", 1)[1]
                     actions = [part.strip() for part in raw.split("|") if part.strip()]
                     if actions:
                         return actions
@@ -439,6 +471,7 @@ class MockLLMClient(BaseLLMClient):
         enable_thinking: bool = False,
         max_tokens: int = 256,
         tier: str = "fast",
+        output_schema: Optional[Dict[str, Any]] = None,
     ) -> LLMResult:
         self._calls += 1
         legal = self._extract_legal_actions(messages)
@@ -461,7 +494,7 @@ class MockLLMClient(BaseLLMClient):
         lesson = random.choice(self._SAMPLE_LESSONS) if (self._calls % 3 == 0) else ""
         reason = f"Chọn {chosen} vì phù hợp nhịp đấu và tối ưu trao đổi máu hiện tại."
         payload = {
-            "action": chosen,
+            "action_id": chosen,
             "reason": reason,
             "thought": random.choice(self._SAMPLE_THOUGHTS),
             "subgoal": f"Thực hiện {chosen} để áp đảo đối thủ.",

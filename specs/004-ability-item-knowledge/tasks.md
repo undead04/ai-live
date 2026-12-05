@@ -27,4 +27,4 @@ description: "Checklist triển khai Spec 004 — Kiến thức Ability & Item h
 
 - [x] T006 [US1][US2][US3][US4][US5] Tạo `tests/test_ability_item_knowledge.py` kiểm tra toàn bộ hành vi Ability fallback, Item fallback, Choice Scarf / Iron Ball speed, Air Balloon / Iron Ball grounding, Mold Breaker vs Item, và thiếu JSON không crash
 - [x] T007 [P] Tạo `docs/architecture/decisions/ADR-005-two-tier-ability-item-knowledge.md` và cập nhật `docs/architecture/modules/game-environments.md`, `docs/architecture/tech-stack.md`, cùng chỉnh lại mô tả Spec 003 trong `data-models.md`, `ADR-004`, `agent-and-memory.md`
-- [x] T008 Chạy verification gates (`export_showdown_text.py`, `compileall`, `test_core.py`, `test_battle_knowledge.py`, `test_kb_anti_poisoning.py`, `test_ability_item_knowledge.py`, `scripts/gen_map.py`) và cập nhật trạng thái Spec 004
+- [x] T008 Chạy verification gates (`export_showdown_text.py`, `compileall`, `test_core.py`, `test_battle_knowledge.py`, `test_kb_anti_poisoning.py`, `test_ability_item_knowledge.py`) và cập nhật trạng thái Spec 004

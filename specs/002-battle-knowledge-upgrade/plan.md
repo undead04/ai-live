@@ -22,7 +22,6 @@ Tách tri thức Pokédex tĩnh thành module dùng chung `src/pokedex_knowledge
 - [x] **II. Dữ liệu tĩnh tra cứu trực tiếp**: Mọi bảng khắc hệ, Ability, STAB, Speed, hiệu ứng chiêu và profile Pokédex đều tra cứu tất định từ `poke-env`, không lưu trùng vào RAG.
 - [x] **III. An toàn hành động & Lazy import**: Không thay đổi contract `LEGAL_ACTIONS` hay lazy import.
 - [x] **IV. Non-blocking 30fps**: Các helper trong `src/pokedex_knowledge.py` chỉ tính toán CPU thuần (<1ms), không gọi mạng.
-- [x] **V. Đúng phạm vi Spec**: Chỉ tạo/sửa `src/pokedex_knowledge.py`, `src/showdown_game.py`, `src/agent.py`, `tests/test_battle_knowledge.py`, và sinh lại `docs/architecture_map.html`.
 
 ## Design Details (Module Changes)
 
@@ -66,4 +65,3 @@ Tách tri thức Pokédex tĩnh thành module dùng chung `src/pokedex_knowledge
 1. `.venv\Scripts\python -m compileall -q src tests` → exit `0`.
 2. `.venv\Scripts\python tests\test_core.py` → `ALL CORE TESTS PASSED!`.
 3. `.venv\Scripts\python tests\test_battle_knowledge.py` → toàn bộ unit tests mới pass.
-4. Cập nhật bản đồ kiến trúc: `.venv\Scripts\python scripts\gen_map.py`.

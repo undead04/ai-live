@@ -98,6 +98,11 @@ class AgentTraceLogger:
                 "subgoal": getattr(decision, "subgoal", ""),
                 "raw_preview": str(getattr(decision, "raw", ""))[:400],
                 "obs_preview": obs_text[:600],
+                "prompt_tokens": getattr(decision, "prompt_tokens", None),
+                "prompt_tokens_estimate": int(
+                    getattr(decision, "prompt_tokens_estimate", 0) or 0
+                ),
+                "llm_input_debug": getattr(decision, "llm_input_debug", {}) or {},
             }
         )
 

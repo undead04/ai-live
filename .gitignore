@@ -12,4 +12,6 @@ saves/
 *.gba
 *.state
 *.mp4
+dist/
+*.egg-info/
 .ipynb_checkpoints/

@@ -96,10 +96,6 @@ class SubtitleExporter:
             f.write("\n".join(lines))
         os.replace(tmp_path, self.path)
 
-    def count(self) -> int:
-        with self._lock:
-            return len(self._cues)
-
     def close(self) -> None:
         with self._lock:
             if self._cues:

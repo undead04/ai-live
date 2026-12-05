@@ -22,4 +22,4 @@ description: "Checklist triển khai Spec 003 — Chống Nhiễm Độc Kho Tri
 ## Phase 3: Kiểm thử & Cập nhật bản đồ (`tests/`, `docs/`)
 
 - [x] T005 [US1][US2][US3][US4] Tạo `tests/test_kb_anti_poisoning.py` kiểm tra: lặp bài học không tăng điểm, trận thua huỷ bài học tạm & trừ điểm `rule_id` đã dùng, trận thắng lưu bài học & cộng điểm, `_is_type_chart_claim()` chặn các câu sai thực tế, `battles` tách biệt khỏi RAG, và `clear_lessons()` giữ nguyên `fact`
-- [x] T006 Chạy verification gates: `compileall`, `tests/test_core.py`, `tests/test_battle_knowledge.py`, `tests/test_kb_anti_poisoning.py`, và chạy lại `scripts/gen_map.py`
+- [x] T006 Chạy verification gates: `compileall`, `tests/test_core.py`, `tests/test_battle_knowledge.py`, `tests/test_kb_anti_poisoning.py`

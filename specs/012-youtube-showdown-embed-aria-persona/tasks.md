@@ -32,4 +32,4 @@ description: "Checklist triển khai Spec 012 — YouTube Minimalist Preview, Sh
 ## Phase 5: Kiểm thử & Xác minh — `US1`, `US2`, `US3`, `US4`
 
 - [x] T009 [US1][US2][US3][US4] Bổ sung test trong `tests/test_preview_broadcast.py` cho `/showdown-stage`, `/api/battle-protocol`, `DummyBattleGame.get_battle_protocol()`, layout tối giản và `DEFAULT_PERSONA`
-- [x] T010 Chạy `compileall`, toàn bộ 11 bộ test đơn vị trong `tests/`, `scripts/gen_map.py`, và kiểm tra HTTP endpoints live (`http://127.0.0.1:8080`, `/api/state`, `/api/battle-protocol`, `/showdown-stage`)
+- [x] T010 Chạy `compileall`, toàn bộ 11 bộ test đơn vị trong `tests/`, và kiểm tra HTTP endpoints live (`http://127.0.0.1:8080`, `/api/state`, `/api/battle-protocol`, `/showdown-stage`)

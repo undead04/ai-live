@@ -4,8 +4,9 @@ from dataclasses import dataclass, field
 import json
 import re
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, model_validator
 
 from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, image_to_data_url, parse_json_loose
@@ -17,6 +18,7 @@ from src.persona import (
     format_display_action,
     sanitize_commentary_reason,
 )
+from src.prompt_renderer import RenderedPrompt, render_prompt
 
 DEFAULT_GAME_GOAL = (
     "Thắng càng nhiều trận đấu Pokémon càng tốt, học từ mỗi trận để chơi giỏi hơn."
@@ -33,6 +35,126 @@ VALID_COMMENTARY_MOODS: Tuple[str, ...] = (
     "salty",
     "ko",
 )
+DECISION_MAX_TOKENS = 450
+SWITCH_LOOP_LENGTH = 4
+
+
+class _UpdatedTeamPlanOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    win_con: List[str] = Field(description="Pokémon chủ lực cần giữ để kết thúc trận.")
+    pivot_support: List[str] = Field(description="Pokémon hỗ trợ hoặc pivot.")
+    sack: List[str] = Field(description="Pokémon có thể hy sinh chiến thuật.")
+    strategy: str = Field(description="Kế hoạch chiến thuật tổng thể.")
+
+    @model_validator(mode="after")
+    def require_plan_content(self) -> "_UpdatedTeamPlanOutput":
+        if not (self.win_con or self.pivot_support or self.sack or self.strategy.strip()):
+            raise ValueError("updated_plan phải chứa ít nhất một mục tiêu hoặc chiến lược.")
+        return self
+
+
+def _build_decision_output_model(
+    valid_action_ids: List[str],
+    *,
+    require_updated_plan: bool,
+) -> type[BaseModel]:
+    action_ids = tuple(str(action_id) for action_id in valid_action_ids)
+    if not action_ids:
+        raise ValueError("valid_action_ids must not be empty.")
+
+    fields: Dict[str, Any] = {
+        "threat_analysis": (
+            str,
+            Field(description="Phân tích mối đe dọa hiện tại trong 1-2 câu tiếng Việt."),
+        ),
+        "candidate_comparison": (
+            str,
+            Field(description="So sánh lựa chọn và phản biện gợi ý heuristic trong 2-3 câu tiếng Việt."),
+        ),
+        "action_id": (
+            Literal.__getitem__(action_ids),
+            Field(description="Chọn chính xác một action_id hợp lệ."),
+        ),
+    }
+    if require_updated_plan:
+        fields["updated_plan"] = (
+            _UpdatedTeamPlanOutput,
+            Field(description="Team Plan cập nhật, gồm đủ win_con, pivot_support, sack và strategy."),
+        )
+    return create_model(
+        "BattleDecisionOutput",
+        __config__=ConfigDict(extra="forbid"),
+        **fields,
+    )
+
+
+def build_decision_output_schema(
+    valid_action_ids: List[str],
+    *,
+    require_updated_plan: bool,
+) -> Dict[str, Any]:
+    """Create the per-turn Pydantic JSON schema with the legal action IDs."""
+    return _build_decision_output_model(
+        valid_action_ids,
+        require_updated_plan=require_updated_plan,
+    ).model_json_schema()
+
+
+def _normalize_decision_payload(
+    data: Dict[str, Any],
+    *,
+    require_updated_plan: bool,
+    action_id_map: Dict[str, str],
+) -> Dict[str, Any]:
+    """Map legacy backend fields to the strict battle-decision contract."""
+    action_id = str(data.get("action_id") or data.get("action") or "").strip()
+    if action_id not in action_id_map:
+        action_id = next(
+            (key for key, action in action_id_map.items() if action.lower() == action_id.lower()),
+            action_id,
+        )
+    normalized: Dict[str, Any] = {
+        "threat_analysis": str(
+            data.get("threat_analysis") or data.get("reason") or data.get("thought") or ""
+        ).strip(),
+        "candidate_comparison": str(
+            data.get("candidate_comparison") or data.get("reason") or data.get("thought") or ""
+        ).strip(),
+        "action_id": action_id,
+    }
+    if require_updated_plan:
+        plan = data.get("updated_plan")
+        if not isinstance(plan, dict):
+            plan = data.get("team_plan")
+            if isinstance(plan, dict):
+                plan = {
+                    "win_con": plan.get("win_con") or [],
+                    "pivot_support": plan.get("pivot_support") or [],
+                    "sack": plan.get("sack") or [],
+                    "strategy": plan.get("strategy") or "",
+                }
+        normalized["updated_plan"] = plan
+    return normalized
+
+
+def _switch_loop_warning(history: List[str]) -> str:
+    if len(history) < SWITCH_LOOP_LENGTH:
+        return ""
+    recent = history[-SWITCH_LOOP_LENGTH:]
+    species = [
+        action.split(":", 1)[1].strip().lower()
+        for action in recent
+        if action.startswith("switch:")
+    ]
+    if len(species) != SWITCH_LOOP_LENGTH:
+        return ""
+    if species[0] == species[1] or species[0] != species[2] or species[1] != species[3]:
+        return ""
+    return (
+        f"SWITCH LOOP phát hiện giữa {species[0]} và {species[1]}: "
+        "tránh đổi qua lại nếu không có lợi ích chiến thuật rõ ràng."
+    )
 
 
 @dataclass
@@ -47,6 +169,9 @@ class AgentDecision:
     retry_count: int = 0
     validation_errors: List[str] = field(default_factory=list)
     reason: str = ""
+    prompt_tokens: Optional[int] = None
+    prompt_tokens_estimate: int = 0
+    llm_input_debug: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -65,6 +190,9 @@ class AgentMemory:
     current_subgoal: str = ""
     team_plan: Dict[str, Any] = field(default_factory=dict)
     team_plan_version: int = 0
+    team_plan_updated_turn: int = 0
+    replan_pending: bool = False
+    replan_reason: str = ""
     session_turns: List[Dict[str, str]] = field(default_factory=list)
     session_summary: str = ""
     history: List[str] = field(default_factory=list)
@@ -77,6 +205,9 @@ class AgentMemory:
             "current_subgoal": self.current_subgoal,
             "team_plan": dict(self.team_plan),
             "team_plan_version": self.team_plan_version,
+            "team_plan_updated_turn": self.team_plan_updated_turn,
+            "replan_pending": self.replan_pending,
+            "replan_reason": self.replan_reason,
             "session_turns": self.session_turns[-16:],
             "session_summary": self.session_summary,
             "history": self.history[-24:],
@@ -103,6 +234,9 @@ class AgentMemory:
             current_subgoal=str(data.get("current_subgoal") or data.get("notes") or ""),
             team_plan=clean_plan,
             team_plan_version=int(data.get("team_plan_version") or 0),
+            team_plan_updated_turn=int(data.get("team_plan_updated_turn") or 0),
+            replan_pending=bool(data.get("replan_pending", False)),
+            replan_reason=str(data.get("replan_reason") or ""),
             session_turns=clean_turns,
             session_summary=str(data.get("session_summary") or ""),
             history=[str(x) for x in (data.get("history") or [])[-24:] if x],
@@ -146,29 +280,37 @@ def _match_legal_action(candidate: str, legal_actions: List[str]) -> Optional[st
     return None
 
 
+def _match_action_reference(
+    candidate: str,
+    legal_actions: List[str],
+    action_id_map: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
+    action = (action_id_map or {}).get(candidate.strip(), candidate)
+    return _match_legal_action(action, legal_actions)
+
+
 def _validate_decision_payload(
     data: Dict[str, Any],
-    legal_actions: List[str],
     *,
-    replan_active: bool = False,
-    allow_missing_team_plan: bool = False,
+    decision_model: type[BaseModel],
 ) -> List[str]:
-    """Validate parsed LLM JSON payload for legal action, clean Vietnamese thought, and optional team_plan."""
+    """Validate the strict dynamic decision output and user-facing Vietnamese."""
     errors: List[str] = []
-    raw_action = str(data.get("action") or "").strip()
-    if _match_legal_action(raw_action, legal_actions) is None:
-        errors.append(f"action '{raw_action}' không nằm trong LEGAL_ACTIONS")
-
-    expl = str(data.get("reason") or data.get("thought") or "").strip()
-    if len(expl) < 5:
-        errors.append("reason/thought rỗng hoặc quá ngắn (cần >=5 ký tự)")
-    elif re.search(r"[\u4e00-\u9fff]", expl):
-        errors.append("reason/thought chứa ký tự tiếng Trung (chỉ dùng tiếng Việt)")
-
-    if replan_active and not allow_missing_team_plan:
-        if not _normalize_team_plan(data.get("team_plan")):
-            errors.append("thiếu team_plan hợp lệ (cần win_con, pivot_support, sack, strategy)")
-
+    try:
+        decision_model.model_validate(data)
+    except ValidationError as exc:
+        errors.extend(
+            f"{'.'.join(str(part) for part in item['loc']) or 'output'}: {item['msg']}"
+            for item in exc.errors()
+        )
+    for field_name in ("threat_analysis", "candidate_comparison"):
+        text = str(data.get(field_name) or "").strip()
+        if len(text) < 5:
+            errors.append(f"{field_name} quá ngắn (cần >=5 ký tự)")
+        elif re.search(r"[\u4e00-\u9fff]", text):
+            errors.append(f"{field_name} chứa ký tự tiếng Trung (chỉ dùng tiếng Việt)")
+    if "updated_plan" in data and not _normalize_team_plan(data.get("updated_plan")):
+        errors.append("updated_plan không chứa mục tiêu Pokémon hoặc chiến lược hợp lệ")
     return errors
 
 
@@ -211,19 +353,54 @@ def _normalize_team_plan(raw: Any) -> Dict[str, Any]:
     }
 
 
-def _format_team_plan(plan: Dict[str, Any]) -> str:
-    if not plan:
-        return ""
-    bits: List[str] = []
-    if plan.get("win_con"):
-        bits.append("Win-Con (giữ máu): " + ", ".join(plan["win_con"]))
-    if plan.get("pivot_support"):
-        bits.append("Pivot/Tank: " + ", ".join(plan["pivot_support"]))
-    if plan.get("sack"):
-        bits.append("Có thể hy sinh: " + ", ".join(plan["sack"]))
-    if plan.get("strategy"):
-        bits.append("Chiến lược: " + str(plan["strategy"]))
-    return " | ".join(bits)
+def _extract_turn_number(observation_text: str, debug_payload: Optional[Dict[str, Any]]) -> int:
+    raw_turn = (debug_payload or {}).get("turn")
+    try:
+        turn = int(raw_turn)
+        if turn > 0:
+            return turn
+    except (TypeError, ValueError):
+        pass
+    match = re.search(r"\b(?:lượt|turn)\s*#?\s*(\d+)", observation_text, re.IGNORECASE)
+    return int(match.group(1)) if match else 0
+
+
+def _safe_fallback_action(
+    legal_actions: List[str],
+    recommended_action: Optional[str],
+    debug_payload: Optional[Dict[str, Any]],
+) -> str:
+    candidates = (debug_payload or {}).get("action_candidates") or []
+    ranked: List[Tuple[float, Dict[str, Any]]] = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            score = float(candidate.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        ranked.append((score, candidate))
+
+    for _, candidate in sorted(ranked, key=lambda item: item[0], reverse=True):
+        action = _match_legal_action(str(candidate.get("label") or ""), legal_actions)
+        if action and not candidate.get("faints_on_switch"):
+            return action
+
+    if ranked:
+        for action in legal_actions:
+            matching = next(
+                (
+                    item
+                    for _, item in ranked
+                    if _match_legal_action(str(item.get("label") or ""), legal_actions) == action
+                ),
+                None,
+            )
+            if matching is None or not matching.get("faints_on_switch"):
+                return action
+        return _match_legal_action(str(recommended_action or ""), legal_actions) or legal_actions[0]
+
+    return _match_legal_action(str(recommended_action or ""), legal_actions) or legal_actions[0]
 
 
 class GameAgent:
@@ -256,6 +433,9 @@ class GameAgent:
         self.memory.current_subgoal = ""
         self.memory.team_plan = {}
         self.memory.team_plan_version = 0
+        self.memory.team_plan_updated_turn = 0
+        self.memory.replan_pending = False
+        self.memory.replan_reason = ""
         with self._commentary_lock:
             self._commentary_turns.clear()
 
@@ -267,34 +447,26 @@ class GameAgent:
         enable_thinking: bool = False,
         replan_active: bool = False,
         replan_reason: str = "",
+        debug_payload: Optional[Dict[str, Any]] = None,
+        rendered_prompt: Optional[RenderedPrompt] = None,
+        switch_loop_warning: str = "",
     ) -> List[Dict[str, Any]]:
-        # KV-cache friendly ordering: Static system -> Episode-stable context -> Dynamic turn state
         messages: List[Dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
-
-        parts = [f"Mục tiêu chính: {self.memory.grand_goal}"]
-        plan_txt = _format_team_plan(self.memory.team_plan)
-        if plan_txt:
-            parts.append(f"KẾ HOẠCH ĐỘI HÌNH (TEAM PLAN - ĐÃ KHÓA): {plan_txt}")
-        if self.memory.session_summary:
-            parts.append(f"Tóm tắt các lượt trước: {self.memory.session_summary}")
-        if self.memory.history:
-            parts.append("Nước đi gần đây: " + " -> ".join(self.memory.history[-8:]))
-        parts.append(f"Trạng thái hiện tại:\n{observation_text}")
-        parts.append("LEGAL_ACTIONS: " + " | ".join(legal_actions))
-        if replan_active:
-            why = f" ({replan_reason})" if replan_reason else ""
-            parts.append(
-                f'(CẬP NHẬT TEAM PLAN{why}: ngoài "action", "reason", '
-                'hãy thêm "team_plan": {"win_con": ["<tên pokémon chủ lực>"], '
-                '"pivot_support": ["<tên tank/support>"], "sack": ["<tên có thể hy sinh>"], '
-                '"strategy": "1 câu kế hoạch tổng quát"}.)'
-            )
-        if enable_thinking:
-            parts.append(
-                '(Lượt bước ngoặt: trả về JSON xuất "action" và "reason" TRƯỚC, '
-                'sau đó thêm "analysis" thật ngắn 1-2 câu (<=25 từ) phân tích kèo/tốc độ/Tera.)'
-            )
-        user_text = "\n\n".join(parts)
+        rendered = rendered_prompt or render_prompt(
+            observation_text,
+            legal_actions,
+            system_prompt=self.system_prompt,
+            game_goal=self.memory.grand_goal,
+            team_plan=self.memory.team_plan,
+            session_summary=self.memory.session_summary,
+            recent_actions=self.memory.history,
+            needs_replan=replan_active,
+            replan_reason=replan_reason,
+            enable_thinking=enable_thinking,
+            debug_payload=debug_payload,
+            switch_loop_warning=switch_loop_warning,
+        )
+        user_text = rendered.user_prompt
 
         if image is not None:
             content: Any = [
@@ -340,55 +512,101 @@ class GameAgent:
         replan_reason: str = "",
         max_retries: int = 2,
         fallback_action: Optional[str] = None,
+        debug_payload: Optional[Dict[str, Any]] = None,
     ) -> AgentDecision:
         if not legal_actions:
             raise ValueError("legal_actions must not be empty.")
 
-        replan_active = bool(needs_replan or not self.memory.team_plan)
-        require_team_plan = bool(needs_replan)
-        best_fallback = _match_legal_action(str(fallback_action or ""), legal_actions) or legal_actions[0]
+        current_turn = _extract_turn_number(observation_text, debug_payload)
+        if needs_replan:
+            self.memory.replan_pending = True
+            self.memory.replan_reason = str(replan_reason or "Cần cập nhật Team Plan")
+        if current_turn == 1 and not self.memory.team_plan:
+            self.memory.replan_pending = True
+            self.memory.replan_reason = self.memory.replan_reason or "Lập kế hoạch đội hình đầu trận"
+        if (
+            self.memory.team_plan
+            and current_turn > 0
+            and self.memory.team_plan_updated_turn > 0
+            and current_turn - self.memory.team_plan_updated_turn > 6
+        ):
+            self.memory.replan_pending = True
+            self.memory.replan_reason = "Đã quá 6 lượt từ lần cập nhật Team Plan"
 
+        require_team_plan = self.memory.replan_pending
+        replan_active = require_team_plan
+        active_replan_reason = str(
+            replan_reason or self.memory.replan_reason or ""
+        )
+        best_fallback = _safe_fallback_action(legal_actions, fallback_action, debug_payload)
+        switch_warning = _switch_loop_warning(self.memory.history)
+        rendered = render_prompt(
+            observation_text,
+            legal_actions,
+            system_prompt=self.system_prompt,
+            game_goal=self.memory.grand_goal,
+            team_plan=self.memory.team_plan,
+            session_summary=self.memory.session_summary,
+            recent_actions=self.memory.history,
+            needs_replan=replan_active,
+            replan_reason=active_replan_reason,
+            enable_thinking=enable_thinking,
+            debug_payload=debug_payload,
+            switch_loop_warning=switch_warning,
+        )
+        decision_model = _build_decision_output_model(
+            list(rendered.action_id_map),
+            require_updated_plan=require_team_plan,
+        )
+        output_schema = decision_model.model_json_schema()
+        rendered.debug_payload["output_schema"] = output_schema
+        rendered.debug_payload["replan_trigger"] = active_replan_reason if require_team_plan else ""
+        rendered.debug_payload["switch_loop_warning"] = switch_warning
         messages = self._build_messages(
             observation_text,
             legal_actions,
             image,
             enable_thinking=enable_thinking,
             replan_active=replan_active,
-            replan_reason=replan_reason,
+            replan_reason=active_replan_reason,
+            debug_payload=debug_payload,
+            rendered_prompt=rendered,
+            switch_loop_warning=switch_warning,
         )
 
         raw_text = ""
         used_thinking = False
         model_name = getattr(self.llm, "model_id", "")
-        if replan_active and enable_thinking:
-            budget = 280
-        elif enable_thinking:
-            budget = 220
-        elif replan_active:
-            budget = 240
-        else:
-            budget = 110
+        budget = DECISION_MAX_TOKENS
 
         retries_allowed = max(0, int(max_retries))
         all_validation_errors: List[str] = []
         last_err_summary = ""
         decision: Optional[AgentDecision] = None
+        prompt_tokens: Optional[int] = None
 
         for attempt in range(retries_allowed + 1):
             is_retry = attempt > 0
             cur_messages = list(messages)
             if is_retry:
-                plan_hint = ', "team_plan": {"win_con":[...],"pivot_support":[...],"sack":[...],"strategy":"..."}' if require_team_plan else ""
-                legal_preview = " | ".join(legal_actions[:14])
+                plan_hint = (
+                    ', "updated_plan": {"win_con":[...],"pivot_support":[...],"sack":[...],"strategy":"..."}'
+                    if require_team_plan
+                    else ""
+                )
+                legal_preview = " | ".join(
+                    f"{action_id}={action}"
+                    for action_id, action in rendered.action_id_map.items()
+                )
                 cur_messages.append({"role": "assistant", "content": raw_text or "{}"})
                 cur_messages.append(
                     {
                         "role": "user",
                         "content": (
                             f"Đầu ra vừa rồi bị lỗi: {last_err_summary}.\n"
-                            f"LEGAL_ACTIONS: {legal_preview}\n"
-                            f'Hãy trả về DUY NHẤT 1 JSON hợp lệ NGẮN GỌN đặt "action" và "reason" lên đầu: '
-                            f'{{"action": "<chọn 1 mục từ LEGAL_ACTIONS>", "reason": "1 câu kỹ thuật ngắn bằng tiếng Việt"{plan_hint}}}'
+                            f"Action IDs hợp lệ: {legal_preview}\n"
+                            "Hãy tuân thủ JSON Schema được cung cấp; giữ nội dung ngắn gọn và "
+                            f"đặt action_id hợp lệ: {plan_hint}"
                         ),
                     }
                 )
@@ -398,30 +616,53 @@ class GameAgent:
                     cur_messages,
                     json_mode=True,
                     enable_thinking=False,
-                    max_tokens=max(budget, 320) if is_retry else budget,
+                    max_tokens=budget,
                     tier="fast" if is_retry else ("smart" if enable_thinking else "fast"),
+                    output_schema=output_schema,
                 )
                 raw_text = result.text
                 model_name = result.model or model_name
-                data = parse_json_loose(raw_text)
-                used_thinking = bool(enable_thinking and bool(str(data.get("analysis") or "").strip()))
-
+                usage_prompt_tokens = (result.usage or {}).get("prompt_tokens")
+                if usage_prompt_tokens is not None:
+                    try:
+                        prompt_tokens = int(usage_prompt_tokens)
+                    except (TypeError, ValueError):
+                        prompt_tokens = None
+                raw_data = parse_json_loose(raw_text)
+                data = _normalize_decision_payload(
+                    raw_data,
+                    require_updated_plan=require_team_plan,
+                    action_id_map=rendered.action_id_map,
+                )
+                used_thinking = bool(
+                    enable_thinking and bool(str(data.get("threat_analysis") or "").strip())
+                )
                 val_errors = _validate_decision_payload(
                     data,
-                    legal_actions,
-                    replan_active=require_team_plan,
-                    allow_missing_team_plan=(attempt >= retries_allowed),
+                    decision_model=decision_model,
                 )
                 if not val_errors:
-                    matched = _match_legal_action(str(data.get("action") or ""), legal_actions) or best_fallback
-                    reason = str(data.get("reason") or "").strip()
-                    thought = str(data.get("thought") or reason).strip()
-                    subgoal = str(data.get("subgoal") or data.get("current_subgoal") or "").strip()
+                    matched = (
+                        _match_action_reference(
+                            str(data.get("action_id") or ""),
+                            legal_actions,
+                            rendered.action_id_map,
+                        )
+                        or best_fallback
+                    )
+                    reason = str(data.get("candidate_comparison") or "").strip()
+                    thought = str(data.get("threat_analysis") or reason).strip()
+                    subgoal = str(raw_data.get("subgoal") or raw_data.get("current_subgoal") or "").strip()
+                    parsed_plan = _normalize_team_plan(data.get("updated_plan"))
                     if replan_active:
-                        parsed_plan = _normalize_team_plan(data.get("team_plan"))
                         if parsed_plan:
                             self.memory.team_plan = parsed_plan
                             self.memory.team_plan_version += 1
+                            self.memory.team_plan_updated_turn = (
+                                current_turn or self.memory.step_count + 1
+                            )
+                            self.memory.replan_pending = False
+                            self.memory.replan_reason = ""
 
                     decision = AgentDecision(
                         thought=thought,
@@ -443,25 +684,31 @@ class GameAgent:
                     continue
 
                 # Exhausted retries: salvage valid legal action if only explanation failed
-                matched = _match_legal_action(str(data.get("action") or ""), legal_actions)
+                matched = _match_action_reference(
+                    str(data.get("action_id") or ""),
+                    legal_actions,
+                    rendered.action_id_map,
+                )
                 raw_expl = re.sub(
                     r"[\u4e00-\u9fff]+",
                     "",
-                    str(data.get("reason") or data.get("thought") or ""),
+                    str(data.get("candidate_comparison") or ""),
                 ).strip()
                 raw_thought = re.sub(
                     r"[\u4e00-\u9fff]+",
                     "",
-                    str(data.get("thought") or raw_expl),
+                    str(data.get("threat_analysis") or raw_expl),
                 ).strip()
-                subgoal = str(data.get("subgoal") or data.get("current_subgoal") or "").strip()
                 if matched is not None:
-                    safe_thought = raw_thought if len(raw_thought) >= 5 else f"Quyết định tung {matched} ngay lượt này!"
+                    safe_thought = (
+                        raw_thought
+                        if len(raw_thought) >= 5
+                        else f"Quyết định tung {matched} ngay lượt này!"
+                    )
                     safe_reason = raw_expl if len(raw_expl) >= 5 else safe_thought
                     decision = AgentDecision(
                         thought=safe_thought,
                         action=matched,
-                        subgoal=subgoal,
                         model=model_name,
                         used_thinking=used_thinking,
                         raw=raw_text,
@@ -479,7 +726,6 @@ class GameAgent:
                     decision = AgentDecision(
                         thought=fb_thought,
                         action=best_fallback,
-                        subgoal=subgoal,
                         model=model_name,
                         used_thinking=used_thinking,
                         raw=raw_text,
@@ -492,7 +738,8 @@ class GameAgent:
                 err_txt = f"LLM error: {exc}"
                 all_validation_errors.append(err_txt)
                 last_err_summary = err_txt
-                if attempt >= retries_allowed:
+                is_timeout = isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower()
+                if is_timeout or attempt >= retries_allowed:
                     print(f"[GameAgent] LLM error ({exc}), falling back to {best_fallback}", flush=True)
                     fb_msg = f"Kết nối AI hơi lag xíu, chọn nhanh {best_fallback}!"
                     decision = AgentDecision(
@@ -506,6 +753,8 @@ class GameAgent:
                         validation_errors=list(all_validation_errors),
                         reason=fb_msg,
                     )
+                    if is_timeout:
+                        break
 
         if decision is None:
             fb_msg = f"Đầu ra chưa hợp lệ, chọn nhanh {best_fallback}!"
@@ -522,6 +771,9 @@ class GameAgent:
             )
 
         self._record_turn(observation_text, decision)
+        decision.prompt_tokens = prompt_tokens
+        decision.prompt_tokens_estimate = rendered.estimated_prompt_tokens
+        decision.llm_input_debug = rendered.debug_payload
         return decision
 
     def commentate(

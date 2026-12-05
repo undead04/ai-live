@@ -23,8 +23,9 @@ from src.pokedex_knowledge import (
     effective_move_multiplier,
     fmt_move_effects,
 )
-from src.showdown_game import _build_label_map
+from src.battle.orders import _build_label_map
 from src.tactical_engine import (
+    ActionCandidate,
     analyze_battle_tactics,
     check_field_noop,
     estimate_damage_pct,
@@ -35,6 +36,11 @@ from src.trace import AgentTraceLogger
 
 
 def test_status_and_flag_ability_immunities() -> None:
+    first_candidate = ActionCandidate("move:test", 0.0, "", False)
+    second_candidate = ActionCandidate("move:test2", 0.0, "", False)
+    first_candidate.advisor_tags.append("heuristic")
+    assert second_candidate.advisor_tags == []
+
     twave = Move("thunderwave", gen=9)
     wisp = Move("willowisp", gen=9)
     toxic = Move("toxic", gen=9)
@@ -176,13 +182,14 @@ def test_tactical_soft_masking_anti_switch_loop_and_thinking() -> None:
     )
 
     report = analyze_battle_tactics(battle, label_map, last_action="switch:garchomp")
-    assert "move:earthquake" not in report.filtered_legal_actions
-    assert "move:stealthrock" not in report.filtered_legal_actions
+    assert "move:earthquake" in report.filtered_legal_actions
+    assert "move:stealthrock" in report.filtered_legal_actions
     assert "move:dragonclaw" in report.filtered_legal_actions
-    assert len(report.filtered_legal_actions) >= 1
+    assert report.filtered_legal_actions == list(label_map)
+    assert any("miễn nhiễm" in reason.lower() for label, reason in report.masked_actions if label == "move:earthquake")
+    assert any("đã có sẵn" in reason.lower() for label, reason in report.masked_actions if label == "move:stealthrock")
     assert report.should_think is True
     assert report.think_reason != ""
-    assert report.fast_path_action == ""
 
     # Anti-switch-loop: switch score should be heavily penalized compared to non-noop move
     scores = {s.label: s.score for s in report.scored_actions}
@@ -220,24 +227,6 @@ def test_tactical_soft_masking_anti_switch_loop_and_thinking() -> None:
     assert easy_report.scored_actions[0].label == "move:earthquake"
     assert easy_report.should_think is False, f"Unexpected thinking on clear turn: {easy_report.think_reason}"
 
-    # Clear faster single-best OHKO (Garchomp vs Magnezone 40% HP) activates 0ms fast_path_action
-    magnezone = Pokemon(gen=9, species="magnezone")
-    magnezone.set_hp("40/100")
-    fp_battle = SimpleNamespace(
-        turn=2,
-        active_pokemon=garchomp,
-        opponent_active_pokemon=magnezone,
-        team={"garchomp": garchomp, "charizard": charizard},
-        opponent_team={"magnezone": magnezone, "charizard": charizard},
-        weather={},
-        side_conditions={},
-        opponent_side_conditions={},
-    )
-    fp_report = analyze_battle_tactics(
-        fp_battle,
-        _build_label_map([SingleBattleOrder(eq), SingleBattleOrder(eq, terastallize=True), SingleBattleOrder(dclaw), SingleBattleOrder(charizard)]),
-    )
-    assert fp_report.fast_path_action == "move:earthquake"
     print("[OK] test_tactical_soft_masking_anti_switch_loop_and_thinking")
 
 
@@ -273,7 +262,10 @@ class _CaptureThinkClient(BaseLLMClient):
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+    def chat(
+        self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256,
+        tier="fast", output_schema=None
+    ):
         self.calls.append(
             {
                 "enable_thinking": enable_thinking,
@@ -306,7 +298,8 @@ def test_structured_cot_thinking_does_not_call_native_think() -> None:
         enable_thinking=True,
     )
     assert stub.calls[0]["enable_thinking"] is False
-    assert '"analysis"' in stub.calls[0]["user_text"]
+    assert '"threat_analysis"' in stub.calls[0]["user_text"]
+    assert '"candidate_comparison"' in stub.calls[0]["user_text"]
     assert d_cot.action == "move:earthquake"
     assert d_cot.used_thinking is True
     print("[OK] test_structured_cot_thinking_does_not_call_native_think")
@@ -375,7 +368,7 @@ def test_recharge_safe_handling_and_tera_speed_hazards() -> None:
     tank._moves["flashcannon"] = Move("flashcannon", gen=9)
 
     volcarona_sr_weak = Pokemon(gen=9, species="volcarona")
-    volcarona_sr_weak.set_hp("100/100")
+    volcarona_sr_weak.set_hp("40/100")
 
     ice_opp = Pokemon(gen=9, species="mamoswine")
     ice_opp.set_hp("100/100")
@@ -414,6 +407,9 @@ def test_recharge_safe_handling_and_tera_speed_hazards() -> None:
     assert scores["move:defog"] >= 58.0, f"Expected boosted defog with hazards, got {scores['move:defog']}"
     volc_line = next(s.summary for s in rep.scored_actions if s.label == "switch:volcarona")
     assert "bẫy -" in volc_line
+    volc_candidate = next(s for s in rep.scored_actions if s.label == "switch:volcarona")
+    assert volc_candidate.entry_hazard_dmg_pct >= 50.0
+    assert volc_candidate.faints_on_switch is True
     print("[OK] test_recharge_safe_handling_and_tera_speed_hazards")
 
 

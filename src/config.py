@@ -24,16 +24,6 @@ class StreamConfig:
     # Persistence & output paths
     memory_path: str = field(default_factory=lambda: os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json"))
     knowledge_db_path: str = field(default_factory=lambda: os.getenv("AI_KNOWLEDGE_DB_PATH", "saves/knowledge.db"))
-    no_llm: bool = field(default_factory=lambda: os.getenv("NO_LLM", "0") == "1")
-    use_neural_policy: bool = field(
-        default_factory=lambda: os.getenv("USE_NEURAL_POLICY", "0") == "1"
-    )
-    neural_model_path: str = field(
-        default_factory=lambda: os.getenv("NEURAL_MODEL_PATH", "saves/tactical_nn.pt")
-    )
-    enable_neural_training: bool = field(
-        default_factory=lambda: os.getenv("ENABLE_NEURAL_TRAINING", "0") == "1"
-    )
     trace_path: str = field(default_factory=lambda: os.getenv("AI_TRACE_PATH", ""))
     subtitle_vi_path: str = field(default_factory=lambda: os.getenv("SUBTITLE_VI_PATH", ""))
     dry_run_output: str = field(default_factory=lambda: os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4"))

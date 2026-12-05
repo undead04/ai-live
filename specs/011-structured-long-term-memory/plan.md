@@ -12,5 +12,5 @@
 2. `src/tactical_engine.py`: Thêm `classify_own_team_roles()`, `classify_opponent_archetype()`, `detect_situation_tags()`.
 3. `src/game.py` & `src/showdown_game.py`: Thêm `battle_telemetry()`, theo dõi số liệu đối thủ theo trận (`_opp_turns`, `_opp_switches`, `_opp_tactical_moves`, `_opp_tera_turn`), nhúng `classify_own_team_roles()` khi `needs_replan=True`, gắn `situation_tags` & `opp_archetype` vào `Observation.info`.
 4. `src/agent.py`, `src/main.py`, `scripts/eval_battles.py`: Thêm `_contains_pokemon_species()`, `team_plan_history`, truyền `tags` + `opp_archetype` vào `decide()`, nâng cấp Plan-Outcome Reflection (`{"lessons": [{"tag": ..., "content": ...}]}`), truyền `telemetry` vào `learn_from_result()`.
-5. `README.md` & `docs/architecture/`: Cập nhật đồng bộ và chạy `scripts/gen_map.py`.
+5. `README.md` & `docs/architecture/`: Cập nhật đồng bộ.
 6. `tests/test_long_term_memory.py` (NEW): Test migration, tag retrieval, `team_profiles`, `classify_own_team_roles`, `classify_opponent_archetype`, `_contains_pokemon_species`, và Plan-Outcome Reflection.

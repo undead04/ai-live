@@ -19,7 +19,7 @@ from src.pokedex_knowledge import (
     fmt_stats_brief,
     summarize_pokemon_profile,
 )
-from src.showdown_game import _build_label_map
+from src.battle.orders import _build_label_map
 
 
 def test_ability_immunities_and_moldbreaker() -> None:

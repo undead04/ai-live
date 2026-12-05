@@ -10,7 +10,7 @@ from typing import Any, Optional
 
 from src.agent import AgentDecision, AgentMemory, GameAgent
 from src.config import StreamConfig
-from src.game import BaseGame, DummyBattleGame
+from src.game import BaseGame, DummyBattleGame, Observation
 from src.knowledge import BattleStatsStore
 from src.llm import (
     BaseLLMClient,
@@ -53,15 +53,6 @@ def _compact_battle_snapshot(obs_text: str) -> str:
     return "\n".join(ln[:140] for ln in chosen)
 
 
-def _extract_fast_reason(obs_text: str, chosen_action: str) -> str:
-    """Pull the Layer 1 tactical summary line for chosen_action so Stream 2 knows why it fired."""
-    for ln in str(obs_text or "").splitlines():
-        s = ln.strip()
-        if chosen_action and chosen_action in s and "->" in s:
-            return s.lstrip("0123456789. ").strip()[:140]
-    return f"Tầng 1 chốt nhanh {chosen_action}."
-
-
 def _save_memory(agent: GameAgent, config: StreamConfig) -> None:
     _ensure_parent_dir(config.memory_path)
     with open(config.memory_path, "w", encoding="utf-8") as f:
@@ -70,9 +61,6 @@ def _save_memory(agent: GameAgent, config: StreamConfig) -> None:
 
 
 def _build_llm_client(config: StreamConfig) -> BaseLLMClient:
-    if config.no_llm:
-        print("[Init] NO_LLM mode enabled (Layer-1 Tactical + Neural Policy only, zero LLM calls).")
-        return MockLLMClient()
     if config.use_mock_ai:
         print("[Init] Using MockLLMClient (offline test mode).")
         return MockLLMClient()
@@ -105,7 +93,6 @@ def _build_llm_client(config: StreamConfig) -> BaseLLMClient:
 
 def _build_game(
     config: StreamConfig,
-    nn_policy: Optional[Any] = None,
 ) -> BaseGame:
     backend = (config.game_backend or "dummy").strip().lower()
     if backend == "showdown":
@@ -123,11 +110,42 @@ def _build_game(
             turn_timeout_sec=config.showdown_turn_timeout_sec if is_ladder else 0.0,
             ladder_cooldown_sec=config.showdown_ladder_cooldown_sec,
             max_battles=config.showdown_max_battles,
-            nn_policy=nn_policy,
         )
     if backend == "dummy":
         return DummyBattleGame()
     raise ValueError(f"Unknown GAME_BACKEND '{config.game_backend}'. Use 'dummy' or 'showdown'.")
+
+
+def _decide_turn(
+    agent: GameAgent,
+    obs: Observation,
+    *,
+    enable_thinking: bool = False,
+    needs_replan: bool = False,
+    replan_reason: str = "",
+) -> AgentDecision:
+    """Use the LLM for choices; execute forced actions without inference."""
+    legal_actions = obs.legal_actions
+    if len(legal_actions) == 1:
+        action = legal_actions[0]
+        decision = AgentDecision(
+            thought=f"Chỉ còn một nước hợp lệ: {action}.",
+            action=action,
+            model="FORCED",
+            reason=f"Chỉ còn một nước hợp lệ: {action}.",
+        )
+        agent._record_turn(obs.text, decision)
+        return decision
+
+    return agent.decide(
+        obs.text,
+        legal_actions,
+        image=obs.frame,
+        enable_thinking=enable_thinking,
+        needs_replan=needs_replan,
+        replan_reason=replan_reason,
+        debug_payload=(obs.info or {}).get("llm_input_debug"),
+    )
 
 
 def _extract_thinking_cues(obs_text: str) -> list[str]:
@@ -145,21 +163,6 @@ def _extract_thinking_cues(obs_text: str) -> list[str]:
 def run(max_seconds: Optional[int] = None) -> None:
     config = StreamConfig()
     kb = BattleStatsStore(config.knowledge_db_path)
-    nn_policy: Optional[Any] = None
-    if config.use_neural_policy or config.enable_neural_training:
-        from src.tactical_nn import TacticalNeuralPolicy
-
-        nn_policy = TacticalNeuralPolicy(
-            config.neural_model_path,
-            learning_rate=1e-4,
-            update_every=1,
-        )
-        nn_st = nn_policy.get_status()
-        print(
-            f"[NeuralRL] Loaded Gen={nn_st['generation']} Battles={nn_st['trained_battles']} "
-            f"BestWR={nn_st['best_win_rate'] * 100:.1f}% Device={nn_st['device']} "
-            f"OnlineTrain={config.enable_neural_training} ({config.neural_model_path})"
-        )
     stats = kb.get_battle_stats()
     if stats["total"] > 0:
         print(
@@ -173,7 +176,7 @@ def run(max_seconds: Optional[int] = None) -> None:
     if tracer.enabled:
         print(f"[Trace] Logging AI agent trace to {config.trace_path}")
 
-    game: BaseGame = _build_game(config, nn_policy=nn_policy)
+    game: BaseGame = _build_game(config)
     print(f"[Init] BattleStatsStore ready ({kb.count()} battles) | Game={type(game).__name__}")
 
     renderer = StreamRenderer(config.width, config.height)
@@ -219,11 +222,7 @@ def run(max_seconds: Optional[int] = None) -> None:
     is_waiting = False
     last_decision_time = 0.0
     recent_actions: list[str] = list(agent.memory.history[-10:])
-    brain_label = (
-        ("RL-NEURAL" if nn_policy is not None else "TACTICAL-L1")
-        if config.no_llm
-        else ("MOCK-AI" if config.use_mock_ai else (llm.model_id.split("/")[-1].upper() or "LLM"))
-    )
+    brain_label = "MOCK-AI" if config.use_mock_ai else (llm.model_id.split("/")[-1].upper() or "LLM")
     ep_turns = 0
     ep_fallbacks = 0
     ep_has_scouting = False
@@ -287,11 +286,6 @@ def run(max_seconds: Optional[int] = None) -> None:
             return
         if stop_event.is_set():
             return
-        nn_status = (
-            nn_policy.get_status()
-            if nn_policy is not None
-            else {"generation": 0, "recent_win_rate": 0.0}
-        )
         preview.update_state(
             {
                 "status": status_str,
@@ -302,8 +296,6 @@ def run(max_seconds: Optional[int] = None) -> None:
                 "kb_count": kb_total,
                 "wins": w_cnt,
                 "losses": l_cnt,
-                "evolution_gen": nn_status["generation"],
-                "evolution_win_rate": nn_status["recent_win_rate"],
                 "subgoal": (
                     str((agent.memory.team_plan or {}).get("strategy") or "").strip()
                     or agent.memory.current_subgoal
@@ -359,28 +351,6 @@ def run(max_seconds: Optional[int] = None) -> None:
                 battle_log=log,
             )
             telem = game.battle_telemetry() or {}
-            if nn_policy is not None and config.enable_neural_training:
-                rl_domain = f"live:{(config.showdown_opponent or 'default').strip().lower()}"
-                nn_upd = nn_policy.record_episode(
-                    trajectory=telem.get("rl_trajectory") or [],
-                    won=won,
-                    hp_margin=float(telem.get("hp_margin", 0.0) or 0.0),
-                    domain=rl_domain,
-                )
-                if nn_upd.get("rolled_back"):
-                    wb_gen = nn_upd.get("window_best_generation", nn_upd["best_generation"])
-                    wb_wr = nn_upd.get("window_best_win_rate", nn_upd["best_win_rate"])
-                    print(
-                        f"[NeuralRL] Rollback ({nn_upd.get('window_domain', rl_domain)}) -> "
-                        f"Gen {wb_gen} (WindowBestWR={wb_wr * 100:.1f}%)",
-                        flush=True,
-                    )
-                elif nn_upd.get("updated"):
-                    print(
-                        f"[NeuralRL] Updated -> Gen {nn_upd['generation']} "
-                        f"(Battles={nn_upd['trained_battles']}, Loss={nn_upd['loss']:.4f})",
-                        flush=True,
-                    )
             if tracer.enabled:
                 tracer.log_battle_end(
                     episode_id=agent.memory.episode_id,
@@ -466,7 +436,16 @@ def run(max_seconds: Optional[int] = None) -> None:
             ep = str((obs.info or {}).get("battle_tag") or "")
             if ep and ep != agent.memory.episode_id:
                 agent.start_episode(ep)
-                game.set_tactical_context({"win_con": [], "sack": [], "has_team_plan": False})
+                game.set_tactical_context(
+                    {
+                        "win_con": [],
+                        "sack": [],
+                        "has_team_plan": False,
+                        "team_plan_version": 0,
+                        "team_plan_updated_turn": 0,
+                        "replan_pending": False,
+                    }
+                )
                 ep_turns = 0
                 ep_fallbacks = 0
                 ep_has_scouting = False
@@ -506,50 +485,25 @@ def run(max_seconds: Optional[int] = None) -> None:
             think_reason = str(obs_info.get("think_reason") or "")
             if not think_reason and needs_replan:
                 think_reason = replan_reason or "Lập kế hoạch đội hình (Team Plan)"
-            fp_act = str(obs_info.get("fast_path_action") or "")
-            rec_act = str(obs_info.get("recommended_action") or "")
-            if config.no_llm:
-                chosen_direct = rec_act if rec_act in obs.legal_actions else obs.legal_actions[0]
-                direct_reason = _extract_fast_reason(obs.text, chosen_direct)
-                decision = AgentDecision(
-                    thought=direct_reason,
-                    action=chosen_direct,
-                    model="RL-NEURAL" if nn_policy is not None else "TACTICAL-L1",
-                    used_thinking=False,
-                    reason=direct_reason,
-                )
-                agent._record_turn(obs.text, decision)
-            elif len(obs.legal_actions) == 1 or (
-                fp_act in obs.legal_actions
-                and not needs_replan
-                and bool(agent.memory.team_plan)
-                and not config.always_thinking
-            ):
-                chosen_fp = obs.legal_actions[0] if len(obs.legal_actions) == 1 else fp_act
-                fp_reason = _extract_fast_reason(obs.text, chosen_fp)
-                decision = AgentDecision(
-                    thought=fp_reason,
-                    action=chosen_fp,
-                    model="RL-FAST" if nn_policy is not None else "TACTICAL-FAST",
-                    used_thinking=False,
-                    reason=fp_reason,
-                )
-                agent._record_turn(obs.text, decision)
-            else:
-                decision = agent.decide(
-                    obs.text,
-                    obs.legal_actions,
-                    image=obs.frame,
-                    enable_thinking=enable_thinking,
-                    needs_replan=needs_replan,
-                    replan_reason=replan_reason,
-                    fallback_action=obs_info.get("recommended_action"),
-                )
+            decision = _decide_turn(
+                agent,
+                obs,
+                enable_thinking=enable_thinking,
+                needs_replan=needs_replan,
+                replan_reason=replan_reason,
+            )
             game.set_tactical_context(
                 {
                     "win_con": agent.memory.team_plan.get("win_con", []),
                     "sack": agent.memory.team_plan.get("sack", []),
                     "has_team_plan": bool(agent.memory.team_plan),
+                    "team_plan_version": agent.memory.team_plan_version,
+                    "team_plan_updated_turn": agent.memory.team_plan_updated_turn,
+                    "replan_pending": bool(
+                        agent.memory.replan_pending
+                        or (needs_replan and decision.model == "FORCED")
+                    ),
+                    "replan_reason": agent.memory.replan_reason or replan_reason,
                 }
             )
             lat_ms = (time.perf_counter() - t0) * 1000.0
@@ -579,8 +533,6 @@ def run(max_seconds: Optional[int] = None) -> None:
                     del recent_actions[:-10]
                 if decision.used_thinking:
                     brain_label = "DEEP-THINK"
-                elif config.no_llm:
-                    brain_label = "RL-NEURAL" if nn_policy is not None else "TACTICAL-L1"
                 elif config.use_mock_ai:
                     brain_label = "MOCK-AI"
                 else:
@@ -616,35 +568,23 @@ def run(max_seconds: Optional[int] = None) -> None:
                 )
                 now_sp = time.monotonic()
                 if speech_pacer.can_speak(priority, now_sp):
-                    if config.no_llm:
-                        en_line, vi_line, mood = speech_pacer.pick_offline_line(event_tag, decision.action)
-                        speech_pacer.mark_spoken(now_sp)
-                        with state_lock:
-                            if last_battle_won is None and not stop_event.is_set():
-                                renderer.set_thought(en_line)
-                                latest_thought = en_line
-                                latest_subtitle_vi = vi_line
-                                latest_mood_override = mood
-                        sub_exporter.add_cue(vi_line)
-                        _push_preview_state("PLAYING")
-                    else:
-                        speech_pacer.mark_spoken(now_sp)
-                        with state_lock:
-                            commentary_seq += 1
-                            my_seq = commentary_seq
-                            pending_commentary_job = (
-                                my_seq,
-                                decision.action,
-                                decision.reason or decision.thought,
-                                turn_events,
-                                snapshot,
-                                event_tag,
-                            )
-                            spawn_commentary = not commentary_busy
-                            if spawn_commentary:
-                                commentary_busy = True
+                    speech_pacer.mark_spoken(now_sp)
+                    with state_lock:
+                        commentary_seq += 1
+                        my_seq = commentary_seq
+                        pending_commentary_job = (
+                            my_seq,
+                            decision.action,
+                            decision.reason or decision.thought,
+                            turn_events,
+                            snapshot,
+                            event_tag,
+                        )
+                        spawn_commentary = not commentary_busy
                         if spawn_commentary:
-                            threading.Thread(target=_run_commentary_loop, daemon=True).start()
+                            commentary_busy = True
+                    if spawn_commentary:
+                        threading.Thread(target=_run_commentary_loop, daemon=True).start()
         except Exception as exc:
             print(f"[ThinkWorker] Unexpected error: {exc}", flush=True)
         finally:
@@ -863,46 +803,7 @@ if __name__ == "__main__":
         action="store_true",
         help="Disable Chromium/Edge Web Broadcast Studio capture and use StreamRenderer canvas",
     )
-    parser.add_argument(
-        "--no-llm",
-        action="store_true",
-        help="Disable all LLM calls and decide directly via Layer-1 Tactical Engine (+ Neural Policy if enabled)",
-    )
-    parser.add_argument(
-        "--use-nn",
-        action="store_true",
-        help="Enable PyTorch Residual Policy-Value neural network (NEURAL_MODEL_PATH)",
-    )
-    parser.add_argument(
-        "--rl-train",
-        action="store_true",
-        help="Enable online Deep RL updates after each completed battle (with Replay Buffer + auto-rollback)",
-    )
-    parser.add_argument(
-        "--rl-only",
-        action="store_true",
-        help="Shortcut for --no-llm --use-nn --rl-train (autonomous Ranked / local play & learn without LLM)",
-    )
-    parser.add_argument(
-        "--nn-model",
-        type=str,
-        default=None,
-        help="Path to TacticalNeuralPolicy checkpoint (default: saves/tactical_nn.pt)",
-    )
     args = parser.parse_args()
-    if args.rl_only:
-        os.environ["NO_LLM"] = "1"
-        os.environ["USE_NEURAL_POLICY"] = "1"
-        os.environ["ENABLE_NEURAL_TRAINING"] = "1"
-    if args.no_llm:
-        os.environ["NO_LLM"] = "1"
-    if args.use_nn:
-        os.environ["USE_NEURAL_POLICY"] = "1"
-    if args.rl_train:
-        os.environ["ENABLE_NEURAL_TRAINING"] = "1"
-        os.environ["USE_NEURAL_POLICY"] = "1"
-    if args.nn_model:
-        os.environ["NEURAL_MODEL_PATH"] = args.nn_model
     if args.trace:
         os.environ["AI_TRACE_PATH"] = args.trace
     if args.thinking:

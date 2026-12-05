@@ -41,7 +41,7 @@ def _dedup_ordered(items: Iterable[str], normalize: bool = False) -> List[str]:
 
 
 def randbats_info(species: str) -> Optional[Dict[str, Any]]:
-    """Return aggregated roles, normalized movepool, abilities, tera types, and level for a species."""
+    """Return aggregated Randbats knowledge and moves repeated across available set variants."""
     sets_db = _load_randbats_sets()
     if not sets_db:
         return None
@@ -63,20 +63,31 @@ def randbats_info(species: str) -> Optional[Dict[str, Any]]:
     moves: List[str] = []
     abilities: List[str] = []
     tera: List[str] = []
+    move_counts: Dict[str, int] = {}
+    move_order: List[str] = []
 
     for s in raw_sets:
         if not isinstance(s, dict):
             continue
         if s.get("role"):
             roles.append(str(s["role"]))
-        moves.extend(s.get("movepool") or [])
+        set_moves = _dedup_ordered(s.get("movepool") or [], normalize=True)
+        moves.extend(set_moves)
+        for move in set_moves:
+            if move not in move_counts:
+                move_order.append(move)
+                move_counts[move] = 0
+            move_counts[move] += 1
         abilities.extend(s.get("abilities") or [])
         tera.extend(s.get("teraTypes") or [])
 
+    move_rank = {move: index for index, move in enumerate(move_order)}
+    likely_moves = sorted(move_order, key=lambda move: (-move_counts[move], move_rank[move]))
     return {
         "level": entry.get("level"),
         "roles": _dedup_ordered(roles),
         "moves": _dedup_ordered(moves, normalize=True),
+        "likely_randbats_moves": likely_moves[:5],
         "abilities": _dedup_ordered(abilities, normalize=True),
         "tera": _dedup_ordered(tera),
     }
@@ -88,7 +99,10 @@ def _fmt_types(mon: Pokemon) -> str:
 
 
 def _hp_pct(mon: Pokemon) -> int:
-    return max(0, min(100, int(round(float(mon.current_hp_fraction or 0.0) * 100))))
+    fraction = float(mon.current_hp_fraction or 0.0)
+    if fraction > 0.0 and not mon.fainted:
+        return max(1, min(100, int(round(fraction * 100))))
+    return max(0, min(100, int(round(fraction * 100))))
 
 
 def scout_line(
@@ -130,10 +144,16 @@ def scout_line(
                 parts.append("Set khả dĩ: " + "/".join(info["roles"]))
             if len(revealed_moves) < 4:
                 revealed_set = set(revealed_moves)
-                cand_limit = 8 if is_active else 5
-                cand_moves = [m for m in info["moves"] if m not in revealed_set][:cand_limit]
+                if is_active:
+                    cand_moves = [
+                        m for m in info["likely_randbats_moves"] if m not in revealed_set
+                    ][:5]
+                    label = "Likely Randbats moves (chưa lộ)"
+                else:
+                    cand_moves = [m for m in info["moves"] if m not in revealed_set][:5]
+                    label = "Chiêu có thể"
                 if cand_moves:
-                    parts.append("Chiêu có thể: " + ", ".join(cand_moves))
+                    parts.append(label + ": " + ", ".join(cand_moves))
             if not mon.ability and info["abilities"]:
                 parts.append("Ability khả dĩ: " + ", ".join(info["abilities"][:3]))
             if info["tera"]:

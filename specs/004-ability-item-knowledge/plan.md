@@ -73,4 +73,3 @@ Triển khai kiến thức Ability và Held Item theo kiến trúc 2 tầng:
 4. `.venv\Scripts\python tests\test_battle_knowledge.py` → pass.
 5. `.venv\Scripts\python tests\test_kb_anti_poisoning.py` → pass.
 6. `.venv\Scripts\python tests\test_ability_item_knowledge.py` → pass.
-7. `.venv\Scripts\python scripts\gen_map.py` → cập nhật `docs/architecture_map.html`.

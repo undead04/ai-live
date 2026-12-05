@@ -10,12 +10,14 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from poke_env.battle.move import Move
 from poke_env.battle.pokemon import Pokemon
+from poke_env.battle.status import Status
 from poke_env.player.battle_order import SingleBattleOrder
 
 from src.agent import AgentDecision, AgentMemory, GameAgent
 from src.game import DummyBattleGame
 from src.llm import BaseLLMClient, LLMResult
-from src.showdown_game import ShowdownGame, _build_label_map
+from src.battle.game import ShowdownGame
+from src.battle.orders import _build_label_map
 from src.tactical_engine import analyze_battle_tactics
 from src.trace import AgentTraceLogger
 
@@ -27,7 +29,10 @@ class _PlanScriptLLM(BaseLLMClient):
         self.payloads = list(payloads)
         self.calls = []
 
-    def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+    def chat(
+        self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256,
+        tier="fast", output_schema=None
+    ):
         idx = min(len(self.calls), len(self.payloads) - 1)
         self.calls.append({"messages": messages, "max_tokens": max_tokens})
         return LLMResult(text=json.dumps(self.payloads[idx], ensure_ascii=False), model=self.model_id)
@@ -81,7 +86,8 @@ def test_team_plan_creation_locking_and_session_compaction() -> None:
     assert agent.memory.team_plan["win_con"] == ["scizor"]
     assert agent.memory.team_plan["sack"] == ["klefki"]
     assert agent.memory.team_plan_version == 1
-    assert llm.calls[0]["max_tokens"] == 240
+    assert agent.memory.team_plan_updated_turn == 1
+    assert llm.calls[0]["max_tokens"] == 450
 
     # Turn 2: needs_replan=False -> unsolicited team_plan MUST be ignored (locked!)
     agent.decide("Obs turn 2", ["move:playrough"], needs_replan=False)
@@ -111,6 +117,7 @@ def test_team_plan_creation_locking_and_session_compaction() -> None:
     restored = AgentMemory.from_dict(agent.memory.to_dict())
     assert restored.team_plan["win_con"] == ["garchomp"]
     assert restored.team_plan_version == 2
+    assert restored.team_plan_updated_turn == 4
     agent.start_episode("battle-gen9randombattle-999")
     assert agent.memory.team_plan == {}
     assert agent.memory.team_plan_version == 0
@@ -123,9 +130,12 @@ def test_showdown_replan_three_triggers() -> None:
     sg._win_con = ()
     sg._sack = ()
     sg._has_team_plan = False
-    sg._broken_wincon_reported = set()
     sg._seen_opp_for_plan = set()
-    sg._endgame_replanned = False
+    sg._opponent_tera_seen = False
+    sg._team_plan_version = 0
+    sg._team_plan_updated_turn = 0
+    sg._pending_replan_reason = ""
+    sg._current_battle = None
 
     scizor = Pokemon(gen=9, species="scizor")
     scizor.set_hp("100/100")
@@ -148,7 +158,15 @@ def test_showdown_replan_three_triggers() -> None:
     assert need0 is True and "đầu trận" in rsn0
 
     # Sync plan -> Turn 2 with nothing new -> False
-    sg.set_tactical_context({"win_con": ["scizor"], "sack": ["klefki"], "has_team_plan": True})
+    sg.set_tactical_context(
+        {
+            "win_con": ["scizor"],
+            "sack": ["klefki"],
+            "has_team_plan": True,
+            "team_plan_version": 1,
+            "team_plan_updated_turn": 1,
+        }
+    )
     battle.turn = 2
     need_calm, _ = sg._detect_replan_trigger_unlocked(battle)
     assert need_calm is False
@@ -160,18 +178,81 @@ def test_showdown_replan_three_triggers() -> None:
     battle.turn = 3
     need_cnt, rsn_cnt = sg._detect_replan_trigger_unlocked(battle)
     assert need_cnt is True and "charizard" in rsn_cnt.lower()
+    assert sg._detect_replan_trigger_unlocked(battle) == (True, rsn_cnt)
 
-    # Trigger 1: Win-Con drops below 20% HP
-    scizor.set_hp("10/100")
+    # Accept a new plan to clear the pending counter trigger.
+    sg.set_tactical_context(
+        {
+            "win_con": ["scizor"],
+            "has_team_plan": True,
+            "team_plan_version": 2,
+            "team_plan_updated_turn": 3,
+            "replan_pending": False,
+        }
+    )
+
+    # Trigger 1: Win-Con drops below 30% HP.
+    scizor.set_hp("25/100")
     battle.turn = 4
     need_brk, rsn_brk = sg._detect_replan_trigger_unlocked(battle)
     assert need_brk is True and "scizor" in rsn_brk.lower()
 
-    # Trigger 3: Endgame transition (turn >= 8 and <= 2 alive own Pokémon)
-    klefki.set_hp("0 fnt")
-    battle.turn = 8
-    need_end, rsn_end = sg._detect_replan_trigger_unlocked(battle)
-    assert need_end is True and "Endgame" in rsn_end
+    sg.set_tactical_context(
+        {
+            "win_con": ["scizor"],
+            "has_team_plan": True,
+            "team_plan_version": 3,
+            "team_plan_updated_turn": 4,
+            "replan_pending": False,
+        }
+    )
+    scizor.set_hp("60/100")
+    scizor.status = Status.TOX
+    need_status, rsn_status = sg._detect_replan_trigger_unlocked(battle)
+    assert need_status is True and "status tox" in rsn_status.lower()
+
+    sg.set_tactical_context(
+        {
+            "win_con": ["scizor"],
+            "has_team_plan": True,
+            "team_plan_version": 4,
+            "team_plan_updated_turn": 4,
+            "replan_pending": False,
+        }
+    )
+    scizor.status = None
+    scizor.set_hp("0 fnt")
+    battle.turn = 5
+    need_faint, rsn_faint = sg._detect_replan_trigger_unlocked(battle)
+    assert need_faint is True and "bị hạ gục" in rsn_faint
+
+    sg.set_tactical_context(
+        {
+            "win_con": ["scizor"],
+            "has_team_plan": True,
+            "team_plan_version": 5,
+            "team_plan_updated_turn": 5,
+            "replan_pending": False,
+        }
+    )
+    scizor.set_hp("60/100")
+    battle.opponent_used_tera = True
+    need_tera, rsn_tera = sg._detect_replan_trigger_unlocked(battle)
+    assert need_tera is True and "tera" in rsn_tera.lower()
+
+    sg.set_tactical_context(
+        {
+            "win_con": ["scizor"],
+            "has_team_plan": True,
+            "team_plan_version": 6,
+            "team_plan_updated_turn": 5,
+            "replan_pending": False,
+        }
+    )
+    battle.opponent_used_tera = False
+    battle.turn = 12
+    need_age, rsn_age = sg._detect_replan_trigger_unlocked(battle)
+    assert need_age is True and "6 lượt" in rsn_age
     print("[OK] test_showdown_replan_three_triggers")
 
 

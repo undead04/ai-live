@@ -34,8 +34,9 @@ def test_aria_persona_and_prompt() -> None:
     assert "Aria" in DEFAULT_SYSTEM_PROMPT
     assert "cả nhà" in DEFAULT_SYSTEM_PROMPT
     assert "LEGAL_ACTIONS" in DEFAULT_SYSTEM_PROMPT
-    assert '"thought"' in DEFAULT_SYSTEM_PROMPT
-    assert '"action"' in DEFAULT_SYSTEM_PROMPT
+    assert '"threat_analysis"' in DEFAULT_SYSTEM_PROMPT
+    assert '"candidate_comparison"' in DEFAULT_SYSTEM_PROMPT
+    assert '"action_id"' in DEFAULT_SYSTEM_PROMPT
     print("[OK] test_aria_persona_and_prompt")
 
 

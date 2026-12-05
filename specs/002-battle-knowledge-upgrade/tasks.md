@@ -24,4 +24,4 @@ description: "Checklist triển khai Spec 002 — Tri thức Tĩnh (Ability, Ch�
 ## Phase 3: Kiểm thử & Cập nhật bản đồ (`tests/`, `docs/`)
 
 - [x] T007 [US1][US2][US3] Tạo `tests/test_battle_knowledge.py` kiểm tra `rotomwash` (Levitate vs Earthquake), `bronzong` (cảnh báo possible `levitate`), `gholdengo` (Good as Gold vs Status), `moldbreaker` xuyên Ability, `fmt_move_effects`, `fmt_stats_brief`, `defensive_risk`, `best_move_summary`, `_build_label_map`, `summarize_pokemon_profile`, và case `opp is None`
-- [x] T008 Chạy verification gates: `compileall`, `tests/test_core.py`, `tests/test_battle_knowledge.py`, và chạy lại `scripts/gen_map.py` (sinh lại `docs/architecture_map.html`)
+- [x] T008 Chạy verification gates: `compileall`, `tests/test_core.py`, `tests/test_battle_knowledge.py`

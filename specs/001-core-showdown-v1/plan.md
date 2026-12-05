@@ -28,7 +28,6 @@ Tái kiến trúc `ai-live` thành 4 tầng tách biệt (`BaseGame` → `GameAg
 | **2. Tách rời `BaseGame` và `poke_env`** | `src/game.py` giữ interface thuần (`Observation`, `BaseGame`, `DummyBattleGame`); chỉ `src/showdown_game.py` import `poke_env`. | `src/main.py` lazy-import `ShowdownGame`; sau này gắn `DoubleBattle` hoặc capture màn hình Champions chỉ cần thêm class kế thừa `BaseGame`. |
 | **3. Đồng bộ bất đồng bộ & Render 30fps** | `ShowdownGame` chạy `poke-env` trên `POKE_LOOP`, cầu nối qua `asyncio.Future` + `threading.Condition`; `get_frame()` cache ảnh theo `_state_version` và dùng `RLock`. | `get_frame()` không bao giờ block mạng; bỏ `game_lock` toàn cục ở `main.py` để stream luôn giữ 30fps mượt. |
 | **4. Chuẩn hoá API Colab `/chat`** | Đổi từ `/decide` (gắn chặt schema RPG) sang `POST /chat` nhận OpenAI `messages` chuẩn. | `colab_ai_server.py` trở thành proxy LLM dùng chung cho mọi game, không cần sửa Colab mỗi khi đổi game. |
-| **5. Tài liệu & Bản đồ kiến trúc** | Giữ **Spec Kit** (`.specify/` + `specs/`) cho quy hoạch & tiến độ; dùng `scripts/gen_map.py` (Python `ast`, 0 AI) thay cho `Understand-Anything`. | Nhẹ repo, chạy <1 giây, 0 tốn token mỗi lần cập nhật sơ đồ phụ thuộc. |
 
 ## Constitution Check
 
@@ -50,10 +49,8 @@ ai-live/
 │   └── tasks.md              # Danh sách task đã hoàn thành & việc tiếp theo
 ├── docs/
 │   ├── ARCHITECTURE.md       # Giải thích luồng chạy, AgentMemory & Knowledge Base
-│   └── architecture_map.html # Bản đồ tương tác sinh tự động từ scripts/gen_map.py
 ├── scripts/
 │   ├── start_showdown.ps1    # Tự tải & bật server Pokémon Showdown local (:8000)
-│   └── gen_map.py            # Quét Python AST sinh docs/architecture_map.html
 ├── src/
 │   ├── main.py               # Vòng lặp 30fps + CLI (--game, --opponent, --mock, --colab-url)
 │   ├── config.py             # StreamConfig (env vars)

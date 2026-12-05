@@ -18,5 +18,5 @@
    - `scout_line()`: trả ngay `f"{mon.species} ({_fmt_types(mon)}) [NGẤT]"` nếu `mon.fainted`; bỏ mô tả dài và `fmt_stats_brief`; chỉ in `Đe doạ ta:`/`Ta đánh:` khi `not is_active`; giới hạn `Chiêu có thể` `[:5]` cho dự bị (`[:8]` cho active).
 4. `src/showdown_game.py`:
    - Trong `_format_battle()`: nâng cấp dòng `Dự bị` thành `Dự bị đội ta (còn X/Y sống): ...` kèm `TT:`, `Item:`, `Ab:`, `risk`, `best_move` và `| Đã ngất: ...`.
-5. `README.md` & `docs/architecture/`: Cập nhật đồng bộ và chạy `scripts/gen_map.py`.
+5. `README.md` & `docs/architecture/`: Cập nhật đồng bộ.
 6. `tests/test_compact_memory_team_status.py` (NEW): Test đầy đủ cho cả 3 User Stories.

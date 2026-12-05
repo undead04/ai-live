@@ -2,6 +2,7 @@
 
 import functools
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -503,6 +504,61 @@ def compare_speed(me: Pokemon, opp: Optional[Pokemon], battle: Optional[Any] = N
         if opp_eff > me_eff * 1.05:
             return f"Tốc độ: Địch có lợi thế (Base Spe {me_base} vs {opp_base}){item_suffix}{field_suffix}"
     return f"Tốc độ: Ngang nhau (Base Spe {me_base} vs {opp_base}){item_suffix}{field_suffix}"
+
+
+def estimate_speed_range(
+    mon: Pokemon,
+    *,
+    is_own: bool,
+    battle: Optional[Any] = None,
+    own_side: Optional[bool] = None,
+) -> Tuple[int, int, bool]:
+    """Estimate effective Speed bounds; unknown opponent items widen the range and mark it uncertain."""
+    stats = getattr(mon, "stats", None) or {}
+    if is_own and stats.get("spe") is not None:
+        low = high = float(stats["spe"])
+    else:
+        base = int((getattr(mon, "base_stats", None) or {}).get("spe") or 0)
+        if not base:
+            return (0, 0, True)
+        level = int(getattr(mon, "level", None) or 80)
+
+        def stat_value(iv: int, ev: int, nature: float) -> float:
+            core = math.floor((2 * base + iv + ev // 4) * level / 100)
+            return math.floor((core + 5) * nature)
+
+        low = float(stat_value(0, 0, 0.9))
+        high = float(stat_value(31, 252, 1.1))
+
+    stage_mult = _stage_mult(int((getattr(mon, "boosts", None) or {}).get("spe") or 0))
+    low *= stage_mult
+    high *= stage_mult
+    if getattr(mon, "status", None) == Status.PAR:
+        low *= 0.5
+        high *= 0.5
+
+    item = known_item(mon)
+    uncertain_item = not is_own and not item
+    if item:
+        item_mult = ITEM_SPEED_MULT.get(item, 1.0)
+        low *= item_mult
+        high *= item_mult
+    elif uncertain_item:
+        low *= ITEM_SPEED_MULT["ironball"]
+        high *= ITEM_SPEED_MULT["choicescarf"]
+
+    if battle is not None:
+        side_is_own = is_own if own_side is None else own_side
+        conditions = (
+            getattr(battle, "side_conditions", None)
+            if side_is_own
+            else getattr(battle, "opponent_side_conditions", None)
+        ) or {}
+        if SideCondition.TAILWIND in conditions:
+            low *= 2.0
+            high *= 2.0
+
+    return (int(math.floor(low)), int(math.ceil(high)), uncertain_item)
 
 
 def defensive_risk(defender: Pokemon, attacker: Optional[Pokemon]) -> str:

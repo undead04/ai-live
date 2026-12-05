@@ -21,5 +21,5 @@
    - `GameAgent.decide(..., needs_replan=False, replan_reason="")`: khóa `team_plan` mặc định, chỉ mở khóa ghi khi `needs_replan` hoặc `not self.memory.team_plan`.
    - `AgentTraceLogger.log_turn()` ghi thêm `has_team_plan`, `needs_replan`, `replan_reason`.
    - `src/main.py` và `scripts/eval_battles.py` đồng bộ `game.set_tactical_context(...)` mỗi lượt và khi `start_episode()`.
-5. `docs/` & `README.md`: Cập nhật `workflows.md`, `agent-and-memory.md`, `game-environments.md`, `data-models.md`, `README.md`, chạy `scripts/gen_map.py`.
+5. `docs/` & `README.md`: Cập nhật `workflows.md`, `agent-and-memory.md`, `game-environments.md`, `data-models.md`, `README.md`.
 6. `tests/test_agent_loop_b2.py`: Unit tests cho Cách A + 3 biến cố Re-plan + Cách B2 + bảo vệ `win_con`.

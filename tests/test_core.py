@@ -12,20 +12,23 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from src.agent import DEFAULT_SYSTEM_PROMPT, GameAgent, _match_legal_action
 from src.config import StreamConfig
-from src.game import DummyBattleGame
+from src.game import DummyBattleGame, Observation
 from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, LLMResult, MockLLMClient, parse_json_loose
+from src.main import _decide_turn
 from src.persona import ARIA_PERSONA
 from src.preview import LivePreviewServer, infer_vtuber_mood, resolve_mood_fallback
 from src.renderer import StreamRenderer
-from src.showdown_game import (
+from src.battle.server import (
     _build_opponent_username,
-    _extract_protocol_failure_events,
-    _extract_updatesearch_games,
-    _fmt_active_effects,
-    _is_unexpected_opponent_init,
     _resolve_showdown_username,
 )
+from src.battle.protocol import (
+    _extract_protocol_failure_events,
+    _extract_updatesearch_games,
+    _is_unexpected_opponent_init,
+)
+from src.battle.formatting import _fmt_active_effects
 from src.tactical_engine import check_field_noop
 from src.trace import AgentTraceLogger
 
@@ -33,7 +36,10 @@ from src.trace import AgentTraceLogger
 class _GarbageLLMClient(BaseLLMClient):
     model_id = "garbage-llm"
 
-    def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+    def chat(
+        self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256,
+        tier="fast", output_schema=None
+    ):
         return LLMResult(text="not json at all <<<>>>", model=self.model_id)
 
 
@@ -102,6 +108,54 @@ def test_agent_fallback_on_garbage() -> None:
     decision = agent.decide("Pikachu HP 100 vs Dragonite HP 100", legal)
     assert decision.action == legal[0]
     print("[OK] test_agent_fallback_on_garbage")
+
+
+def test_llm_decides_over_tactical_recommendation() -> None:
+    class _ChoiceLLM(BaseLLMClient):
+        model_id = "choice-llm"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(
+            self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256,
+            tier="fast", output_schema=None
+        ):
+            self.calls += 1
+            return LLMResult(
+                text=json.dumps(
+                    {"action": "switch:corviknight", "reason": "Đổi sang Corviknight để giữ lợi thế."},
+                    ensure_ascii=False,
+                ),
+                model=self.model_id,
+            )
+
+    llm = _ChoiceLLM()
+    agent = GameAgent(llm=llm)
+    obs = Observation(
+        text="TA: Slowbro | ĐỊCH: Heatran",
+        legal_actions=["move:scald", "switch:corviknight"],
+        info={
+            "recommended_action": "move:scald",
+            "needs_replan": False,
+        },
+    )
+
+    decision = _decide_turn(agent, obs)
+
+    assert llm.calls == 1
+    assert decision.action == "switch:corviknight"
+    assert not decision.used_fallback
+
+    forced_obs = Observation(
+        text="Chỉ còn một nước hợp lệ",
+        legal_actions=["move:recharge"],
+    )
+    forced_decision = _decide_turn(agent, forced_obs)
+    assert forced_decision.action == "move:recharge"
+    assert forced_decision.model == "FORCED"
+    assert llm.calls == 1
+    print("[OK] test_llm_decides_over_tactical_recommendation")
 
 
 def test_renderer_output_size() -> None:
@@ -453,7 +507,7 @@ def test_agent_parser_reflection_kb_and_forced_switch() -> None:
     fut = SimpleNamespace(done=lambda: True)
     battle_fs = SimpleNamespace(force_switch=True)
     sg._pending = (battle_fs, {"switch:corviknight": SingleBattleOrder(mon_c)}, fut)
-    import src.showdown_game as sg_mod
+    import src.battle.game as sg_mod
     orig_call = sg_mod.POKE_LOOP.call_soon_threadsafe
     sg_mod.POKE_LOOP.call_soon_threadsafe = lambda *a, **k: None
     try:
@@ -481,7 +535,13 @@ def test_split_prompts_kv_cache_and_commentary() -> None:
     c_prompt = build_commentary_system_prompt(ARIA_PERSONA)
     assert b_prompt == BATTLE_SYSTEM_PROMPT
     assert c_prompt == COMMENTARY_SYSTEM_PROMPT
-    assert "Tầng 1" in b_prompt and "LEGAL_ACTIONS" in b_prompt and '"reason"' in b_prompt
+    assert (
+        "Tầng 1" in b_prompt
+        and "# ACTIONS" in b_prompt
+        and '"threat_analysis"' in b_prompt
+        and '"candidate_comparison"' in b_prompt
+        and '"updated_plan"' in b_prompt
+    )
     assert "cả nhà" not in b_prompt and "Aria" not in b_prompt and "VALID MOODS" not in b_prompt
     assert "VALID MOODS" in c_prompt and '"subtitle_vi"' in c_prompt
     assert "VÍ DỤ CÂU THOẠI MẪU" not in c_prompt and "FEW-SHOT" not in c_prompt
@@ -496,10 +556,13 @@ def test_split_prompts_kv_cache_and_commentary() -> None:
             self.calls: list[list[dict]] = []
             self.fail_first_turn2 = False
 
-        def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+        def chat(
+            self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256,
+            tier="fast", output_schema=None
+        ):
             self.calls.append(messages)
             sys_msg = messages[0]["content"]
-            if "LEGAL_ACTIONS:" in messages[-1]["content"]:
+            if "# ACTIONS" in messages[1]["content"]:
                 if self.fail_first_turn2 and len(messages) == 2:
                     self.fail_first_turn2 = False
                     return LLMResult(text="not-json", model=self.model_id, used_thinking=False)
@@ -549,15 +612,14 @@ def test_split_prompts_kv_cache_and_commentary() -> None:
     assert len(turn2_att1) == 4
     assert turn2_att1[:2] == turn2_att0
 
-    # Prompt layout checks: Static -> Episode-stable -> Dynamic ordering without RAG clutter
+    # Prompt layout is ordered and compact, with recent events after tactical context.
     u2 = turn2_att0[1]["content"]
     assert "KINH NGHIỆM ĐÃ HỌC:" not in u2
     assert (
-        u2.index("Mục tiêu chính:")
-        < u2.index("KẾ HOẠCH ĐỘI HÌNH")
-        < u2.index("Nước đi gần đây:")
-        < u2.index("Trạng thái hiện tại:")
-        < u2.index("LEGAL_ACTIONS:")
+        u2.index("# STATE")
+        < u2.index("# ACTIVE MATCHUP")
+        < u2.index("# ACTIONS")
+        < u2.index("# RECENT LOG")
     )
 
     # 3. MockLLMClient handles both Stream 1 (reason) and Stream 2 (commentate)
@@ -680,6 +742,7 @@ if __name__ == "__main__":
     test_parse_json_loose()
     test_agent_and_dummy_battle_loop()
     test_agent_fallback_on_garbage()
+    test_llm_decides_over_tactical_recommendation()
     test_renderer_output_size()
     test_aria_persona_and_7_moods()
     test_stream_naming_and_layout_polish()

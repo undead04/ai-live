@@ -29,4 +29,4 @@ description: "Checklist triển khai Spec 005 — Phiên Theo Trận & Sổ Trin
 
 - [x] T008 [US1][US2][US3][US4] Tạo `tests/test_battle_session_scouting.py` kiểm thử đủ 7 kịch bản (session reset, pending/promote, reflection, scouting/randbats, diff reveals, fallback thiếu JSON, DummyBattleGame)
 - [x] T009 [P] Tạo `docs/architecture/decisions/ADR-006-battle-session-and-scouting.md` và cập nhật `data-models.md`, `tech-stack.md`, `README.md`, `modules/{agent-and-memory,game-environments,streaming-pipeline}.md`
-- [x] T010 Chạy toàn bộ verification gates (`export_showdown_text.py`, `compileall`, `test_core.py`, `test_battle_knowledge.py`, `test_kb_anti_poisoning.py`, `test_ability_item_knowledge.py`, `test_battle_session_scouting.py`, `test_showdown_e2e.py` nếu có port 8000, `scripts/gen_map.py`) và cập nhật Spec 005 thành `Implemented`
+- [x] T010 Chạy toàn bộ verification gates (`export_showdown_text.py`, `compileall`, `test_core.py`, `test_battle_knowledge.py`, `test_kb_anti_poisoning.py`, `test_ability_item_knowledge.py`, `test_battle_session_scouting.py`, `test_showdown_e2e.py` nếu có port 8000) và cập nhật Spec 005 thành `Implemented`

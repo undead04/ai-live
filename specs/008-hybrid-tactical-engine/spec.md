@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-01
 
-**Status**: In Progress
+**Status**: Implemented; decision routing clarified by `016-llm-only-brain`
 
 **Input**: Nâng cấp kiến trúc Hybrid gồm Tầng 1 tính toán chiến thuật tất định (ước lượng `% HP`, nhận diện OHKO/2HKO, lọc miễn nhiễm/vô hiệu cho cả Status/Ability/Field, hỗ trợ Mega Evolution + Z-Move + Terastallize, chống lặp `switch:`), bật Adaptive Thinking xuyên suốt pipeline, lọc bài học rác khỏi Knowledge Base và nâng cấu hình Colab mặc định lên `Qwen/Qwen3.5-9B` FP8.
 

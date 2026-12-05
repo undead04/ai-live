@@ -33,7 +33,7 @@ description: "Trạng thái triển khai thực tế của ai-live (v1 Core + Sh
 ## Phase 4: Quy chuẩn Spec Kit & Tài liệu kiến trúc ✅ Hoàn tất
 
 - [x] T014 Cài `specify-cli` (`1.4.6.dev0`) và khởi tạo Spec Kit cho Antigravity (`.specify/`, `.agents/skills/speckit-*`, `.specify/memory/constitution.md`, `AGENTS.md`)
-- [x] T015 Viết `scripts/gen_map.py` (quét Python AST, 0 AI) sinh `docs/architecture_map.html` và viết `docs/ARCHITECTURE.md` giải thích cơ chế Memory & Knowledge Base
+- [x] T015 Viết `docs/ARCHITECTURE.md` giải thích cơ chế Memory & Knowledge Base
 - [x] T016 Lập bộ hồ sơ baseline `specs/001-core-showdown-v1/` (`spec.md`, `plan.md`, `tasks.md`)
 
 ---

@@ -4,7 +4,7 @@ import json
 import os
 import sys
 import tempfile
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -31,6 +31,7 @@ class _ScriptedLLMClient(BaseLLMClient):
         enable_thinking: bool = False,
         max_tokens: int = 256,
         tier: str = "fast",
+        output_schema: Optional[Dict[str, Any]] = None,
     ) -> LLMResult:
         item = self._payloads[min(self._idx, len(self._payloads) - 1)]
         self._idx += 1
@@ -222,7 +223,10 @@ def test_decision_validation_retry_and_smart_fallback() -> None:
             self._payloads = list(payloads)
             self.calls: List[Dict[str, Any]] = []
 
-        def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+        def chat(
+            self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256,
+            tier="fast", output_schema=None
+        ):
             idx = min(len(self.calls), len(self._payloads) - 1)
             self.calls.append({"enable_thinking": enable_thinking, "messages": messages})
             item = self._payloads[idx]
@@ -233,7 +237,16 @@ def test_decision_validation_retry_and_smart_fallback() -> None:
     llm1 = _RetrySpyLLM(
         [
             {"thought": "Thử đánh bừa", "action": "move:nonexistent"},
-            {"thought": "Tung Thunderbolt dứt điểm ngay!", "action": "move:thunderbolt"},
+            {
+                "thought": "Tung Thunderbolt dứt điểm ngay!",
+                "action": "move:thunderbolt",
+                "team_plan": {
+                    "win_con": ["pikachu"],
+                    "pivot_support": [],
+                    "sack": [],
+                    "strategy": "Giữ Pikachu để kết thúc trận.",
+                },
+            },
         ]
     )
     ag1 = GameAgent(llm=llm1)

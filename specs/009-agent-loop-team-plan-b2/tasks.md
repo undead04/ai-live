@@ -6,5 +6,5 @@
 - [x] T004 Implement event-triggered Re-plan detection (3 triggers) & `set_tactical_context()` in `src/showdown_game.py`
 - [x] T005 Add `AgentMemory.team_plan`, locking/re-plan logic & `session_turns[-2:]` in `src/agent.py`
 - [x] T006 Wire `needs_replan`, `replan_reason`, and `set_tactical_context` in `src/trace.py`, `src/main.py`, and `scripts/eval_battles.py`
-- [x] T007 Update `README.md` and `docs/architecture/` (`workflows.md`, `agent-and-memory.md`, `game-environments.md`, `data-models.md`) and regenerate `docs/architecture_map.html`
+- [x] T007 Update `README.md` and `docs/architecture/` (`workflows.md`, `agent-and-memory.md`, `game-environments.md`, `data-models.md`)
 - [x] T008 Create `tests/test_agent_loop_b2.py` and run full verification gates (`compileall`, all 9 unit test suites, and Showdown E2E if port 8000 is open)

@@ -1,4 +1,4 @@
-# Definition of Done (DoD) — AI Agent & Tự Học
+# Definition of Done (DoD) — AI Agent
 
 Tài liệu quy định tiêu chuẩn **Definition of Done (DoD)** cho AI Agent trong `ai-live`, kết hợp giữa **Code Verification Gates** (tĩnh/unit) và **Runtime Trace Verification Gates** ([scripts/verify_agent.py](../../scripts/verify_agent.py)).
 
@@ -19,7 +19,6 @@ Tài liệu quy định tiêu chuẩn **Definition of Done (DoD)** cho AI Agent 
    - `tests/test_preview_broadcast.py`
    - `tests/test_ranked_ladder.py`
    - `tests/test_tactical_engine.py`
-   - `tests/test_tactical_nn.py`
 3. E2E Showdown (`tests/test_showdown_e2e.py`) pass khi server Showdown chạy ở cổng `8000`.
 
 ---

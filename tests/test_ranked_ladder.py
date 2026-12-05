@@ -17,11 +17,13 @@ from poke_env.ps_client.server_configuration import ShowdownServerConfiguration
 
 from src.config import StreamConfig
 from src.game import BaseGame, DummyBattleGame
-from src.showdown_game import (
-    ShowdownGame,
+from src.battle.game import ShowdownGame
+from src.battle.protocol import (
     _extract_fatal_server_error,
-    _format_requires_team,
     _is_chat_protocol_line,
+)
+from src.battle.server import (
+    _format_requires_team,
     _is_official_server_url,
     _load_custom_team,
     _resolve_server_configuration,

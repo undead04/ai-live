@@ -27,4 +27,4 @@ description: "Checklist triển khai Spec 007 — Web Broadcast Preview & Reacti
 
 - [x] T006 [US1][US2][US4] Tạo `tests/test_preview_broadcast.py` kiểm tra `infer_vtuber_mood()`, tất cả route HTTP, `/api/state`, và chặn path traversal
 - [x] T007 [P] Tạo `docs/architecture/decisions/ADR-008-vtuber-web-broadcast-preview.md` và cập nhật `docs/architecture/design-system.md`, `docs/architecture/modules/streaming-pipeline.md`
-- [x] T008 Chạy verification gates (`compileall`, 7 bộ test, kiểm tra live `http://localhost:8080` bằng browser subagent, `gen_map.py`) và cập nhật Spec 007 thành `Implemented`
+- [x] T008 Chạy verification gates (`compileall`, 7 bộ test, kiểm tra live `http://localhost:8080` bằng browser subagent) và cập nhật Spec 007 thành `Implemented`

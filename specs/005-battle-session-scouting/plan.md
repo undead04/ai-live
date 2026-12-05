@@ -60,4 +60,3 @@ Nâng cấp hệ thống theo 4 trục đồng bộ:
 6. `.venv\Scripts\python tests\test_ability_item_knowledge.py` → pass.
 7. `.venv\Scripts\python tests\test_battle_session_scouting.py` → pass.
 8. `.venv\Scripts\python tests\test_showdown_e2e.py` (nếu cổng `8000` đang lắng nghe) + smoke check `--game showdown --mock`.
-9. `.venv\Scripts\python scripts\gen_map.py` → cập nhật `docs/architecture_map.html`.

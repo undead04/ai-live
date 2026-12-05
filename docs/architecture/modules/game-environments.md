@@ -1,4 +1,4 @@
-# Module: Game Environments (`game.py`, `showdown_game.py`, `pokedex_knowledge.py`, `battle_scouting.py`, `tactical_engine.py`)
+# Module: Game Environments (`game.py`, `battle/`, `tactics/`, `pokedex_knowledge.py`, `battle_scouting.py`)
 
 Nhóm module này đóng gói toàn bộ logic trò chơi, trinh sát đối thủ và cung cấp giao diện thống nhất cho `GameAgent` và `StreamRenderer`.
 
@@ -12,8 +12,10 @@ Nhóm module này đóng gói toàn bộ logic trò chơi, trinh sát đối th�
 ---
 
 ## 2. [src/showdown_game.py](../../../src/showdown_game.py)
-- **`ShowdownGame(BaseGame)`**: Adapter kết nối server Pokémon Showdown (mặc định `ws://localhost:8000/showdown/websocket`, thể thức `gen9randombattle`).
-- **`_LLMBridgePlayer(Player)`**: Subclass của `poke_env.player.Player` chạy trên `POKE_LOOP`. Khi đến lượt (`choose_move`), nó đồng bộ trạng thái trận vào `ShowdownGame` và chờ quyết định qua `asyncio.Future` (`_safe_set_result`).
+- Đây là compatibility facade giữ import path cũ; implementation được chia trong [`src/battle/`](../../../src/battle/).
+- **`ShowdownGame(BaseGame)`** (`battle/game.py`): Adapter kết nối server Pokémon Showdown (mặc định `ws://localhost:8000/showdown/websocket`, thể thức `gen9randombattle`).
+- **`_LLMBridgePlayer(Player)`** (`battle/player.py`): Subclass của `poke_env.player.Player` chạy trên `POKE_LOOP`; đồng bộ trạng thái trận và chờ quyết định qua `asyncio.Future`.
+- **`battle/observation.py`, `battle/lifecycle.py`**: Tách formatter trạng thái và vòng đời session/kết nối; `battle/protocol.py`, `battle/server.py`, `battle/formatting.py`, `battle/orders.py` chứa các helper theo trách nhiệm.
 - **Trạng thái đội ta & Nhật ký trận (`_battle_log` & `battle_log()`)**: Hiển thị đầy đủ `Dự bị đội ta (còn X/6 sống):` gồm `TT` (trạng thái xấu), `Item`, `Ab`, `Tera`, utility tags (`Phá bẫy`/`Hồi máu`/`Ưu tiên`), volatile effects (`_fmt_active_effects`: `Leech Seed`, `Substitute`, `Taunt`, `Yawn`, `Perish1-3`, `Destiny Bond`, `Protosynthesis`, `Quark Drive`...), rủi ro phòng thủ, chiêu phản công tốt nhất và `Đã ngất:`; hiển thị thêm trạng thái Tera của địch (`Địch Tera`), `[ĐÃ TERA]`, chiêu địch vừa dùng + `[KHÓA CHOICE!]`, PP chiêu đã lộ của địch, số lớp bẫy (`SPIKES x2`) + số lượt còn lại của sân/màn chắn/thời tiết, số quân địch chưa lộ (`địch còn X/6 sống, Y chưa lộ`), và cờ `[BẮT BUỘC ĐỔI SAU KHI NGẤT]` / `[BỊ KHÓA SÂN - KHÔNG THỂ ĐỔI]`. Trích xuất cả chiêu đối thủ vừa tung ra lẫn sự kiện thất bại/miễn nhiễm/hụt (`_extract_protocol_failure_events`) vào nhật ký và theo dõi `_opp_switched_last_turn`.
 - **Dọn phòng cũ & Chống nối tiếp switch giả**: `_cleanup_stale_battles_on_startup()` + `_forfeit_stale_room()` chặn rejoin trận dở trên local Showdown khi khởi động; `close()` chủ động `/forfeit` và `/leave`; `step()` không ghi forced-switch vào `_last_chosen_action`; mặc định tên bot `AriaBot` (đối thủ `RivalBotXX`).
 - **Hỗ trợ Gimmick & Event-Triggered Re-plan**: `_build_label_map` sinh nhãn cho chiêu thường, `+mega`, `+zmove`, `+tera` (lọc `dynamax`). `observe()` truyền `opp_just_switched` vào `analyze_battle_tactics()` và gắn `recommended_action` vào `Observation.info`.
@@ -38,16 +40,16 @@ Cung cấp tri thức cơ chế Pokémon tất định theo mô hình **2 tầng
 ---
 
 ## 4. [src/battle_scouting.py](../../../src/battle_scouting.py)
-Cung cấp Sổ Trinh Sát Đối Thủ và bộ phát hiện sự kiện lộ thông tin (chỉ import từ `src/showdown_game.py`):
+Cung cấp Sổ Trinh Sát Đối Thủ và bộ phát hiện sự kiện lộ thông tin, được dùng bởi adapter trong `src/battle/game.py`:
 - **`randbats_info(species)`**: Tra cứu set `gen9randombattle` từ [data/showdown/randbats_gen9_sets.json](../../../data/showdown/randbats_gen9_sets.json) (có fallback `baseSpecies` qua `GenData`).
 - **`scout_line()` & `format_scouting_sheet()`**: Dựng khối `SỔ TRINH SÁT ĐỊCH:` tinh gọn — con đã ngất nén còn `<species> (<types>) [NGẤT]`; con `[TRÊN SÂN]` bỏ lặp `Base Stats`/`Đe doạ ta`/`Ta đánh` (giữ `Set khả dĩ`, tối đa 8 chiêu đoán, `Tera`); con dự bị còn sống giữ đầy đủ kèo + tối đa 5 chiêu đoán.
 - **`snapshot_opponent_team()` & `diff_opponent_reveals()`**: So sánh snapshot qua từng lượt để tự động ghi nhận loài mới, Ability mới, Item mới/bị mất, chiêu mới và hạ gục vào `_battle_log`.
 
 ---
 
-## 5. [src/tactical_engine.py](../../../src/tactical_engine.py)
-Tầng 1 tính toán chiến thuật tất định (chạy `< 5ms` trên CPU, chỉ import từ `src/showdown_game.py`):
+## 5. [src/tactical_engine.py](../../../src/tactical_engine.py) và [`src/tactics/`](../../../src/tactics/)
+`src/tactical_engine.py` là compatibility facade; implementation được chia theo hợp đồng dữ liệu (`models.py`), damage/speed (`damage.py`), action evaluation (`evaluation.py`) và battle analysis (`analysis.py`):
 - **`estimate_damage_pct()` & `estimate_opponent_threat()`**: Ước lượng `% HP` gây ra (hỗ trợ `+mega`, `+zmove`, `+tera` + gắn nhãn `[TERA: <TYPE>]`, xử lý an toàn `Move('recharge')`); khi địch lộ <2 move, tính thêm boosts/Item/Burn/Thời tiết và coverage phổ biến từ `randbats_gen9_sets.json`.
 - **Soft Action Masking & `check_field_noop()`**: Ẩn các chiêu chắc chắn 0% (miễn nhiễm hệ/Ability/Item, `leechseed`/`substitute`/`taunt`/`encore`/`yawn`/status vô hiệu, bẫy/màn chắn đã bật sẵn, hồi máu khi HP >= 95%) khỏi `Observation.legal_actions`.
-- **`analyze_battle_tactics()` & `_estimate_switch_hazard_pct()`**: Chấm điểm đa dạng `TOP GỢI Ý` (tối đa 6 mục gồm cả Top move + Top switch/utility), tính sát thương Entry Hazards + tốc độ khi switch-in, chống lặp stall/pivot, dự báo 2 lượt (B2), trích 38 đặc trưng mỗi nước đi (`ACTION_FEATURE_DIM = 38`), áp dụng `nn_policy` Residual nếu bật `--use-nn`, gắn nhãn lý do bật Tera (`Tera né điểm yếu` / `Tera lật OHKO`), và xuất `recommended_action` + `fast_path_action`.
+- **`analyze_battle_tactics()` & `_estimate_switch_hazard_pct()`**: Chấm điểm đa dạng `TOP GỢI Ý` (tối đa 6 mục gồm cả Top move + Top switch/utility), tính sát thương Entry Hazards + tốc độ khi switch-in, chống lặp stall/pivot, dự báo 2 lượt (B2), gắn nhãn lý do bật Tera (`Tera né điểm yếu` / `Tera lật OHKO`), và xuất `recommended_action` làm context/fallback. LLM quyết định action trên mọi lượt có nhiều lựa chọn.
 - **`classify_own_team_roles()`**: Gắn vai trò, `Tera:<TYPE>` và danh sách chiêu của 6 con đội ta đối chiếu team địch khi `needs_replan=True`.

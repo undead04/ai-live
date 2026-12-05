@@ -13,10 +13,18 @@ from poke_env.battle.status import Status
 from poke_env.player.battle_order import SingleBattleOrder
 
 from src.agent import GameAgent
-from src.battle_scouting import format_scouting_sheet, scout_line
+from src.battle_scouting import (
+    _hp_pct as _scout_hp_pct,
+    format_scouting_sheet,
+    randbats_info,
+    scout_line,
+)
 from src.game import DummyBattleGame
 from src.llm import BaseLLMClient, LLMResult
-from src.showdown_game import ShowdownGame, _build_label_map
+from src.pokedex_knowledge import estimate_speed_range
+from src.battle.game import ShowdownGame
+from src.battle.orders import _build_label_map
+from src.battle.formatting import _hp_pct as _showdown_hp_pct
 
 
 class _SpyLLMClient(BaseLLMClient):
@@ -25,14 +33,24 @@ class _SpyLLMClient(BaseLLMClient):
     def __init__(self) -> None:
         self.messages_log = []
 
-    def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast"):
+    def chat(
+        self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256,
+        tier="fast", output_schema=None
+    ):
         self.messages_log.append(messages)
         payload = {
-            "thought": "Đánh chuẩn chỉ thôi nào!",
+            "thought": "Đánh chuẩn chỉ để giữ nhịp trận.",
             "action": "move:earthquake",
             "subgoal": "Hạ gục đối thủ",
             "lesson": "",
         }
+        if output_schema and "updated_plan" in output_schema.get("properties", {}):
+            payload["updated_plan"] = {
+                "win_con": ["garchomp"],
+                "pivot_support": [],
+                "sack": [],
+                "strategy": "Giữ Garchomp làm chủ lực.",
+            }
         return LLMResult(text=json.dumps(payload, ensure_ascii=False), model=self.model_id)
 
 
@@ -78,6 +96,7 @@ def test_compact_scouting_sheet_fainted_and_dedup() -> None:
 
     act_line = scout_line(garchomp, me, is_active=True, randbats=True)
     assert "[TRÊN SÂN]" in act_line
+    assert "Likely Randbats moves (chưa lộ):" in act_line
     assert "Base " not in act_line
     assert "Đe doạ ta:" not in act_line
     assert "Ta đánh:" not in act_line
@@ -95,7 +114,77 @@ def test_compact_scouting_sheet_fainted_and_dedup() -> None:
     )
     assert "SỔ TRINH SÁT ĐỊCH:" in sheet
     assert "pikachu (ELECTRIC) [NGẤT]" in sheet
+    likely = randbats_info("garchomp")
+    assert likely is not None
+    assert likely["likely_randbats_moves"][0] == "earthquake"
     print("[OK] test_compact_scouting_sheet_fainted_and_dedup")
+
+
+def test_phase1_hp_priority_and_speed_uncertainty() -> None:
+    low_hp = Pokemon(gen=9, species="garchomp")
+    low_hp.set_hp("1/1000")
+    assert _showdown_hp_pct(low_hp) == 1
+    assert _scout_hp_pct(low_hp) == 1
+
+    low_hp.set_hp("0 fnt")
+    assert _showdown_hp_pct(low_hp) == 0
+    assert _scout_hp_pct(low_hp) == 0
+
+    speed_min, speed_max, uncertain = estimate_speed_range(low_hp, is_own=False)
+    assert speed_min < speed_max
+    assert uncertain is True
+    low_hp.item = "choicescarf"
+    _, _, known_item_uncertain = estimate_speed_range(low_hp, is_own=False)
+    assert known_item_uncertain is False
+    print("[OK] test_phase1_hp_priority_and_speed_uncertainty")
+
+
+def test_switch_hazard_death_warning_in_observation() -> None:
+    from poke_env.battle.side_condition import SideCondition
+
+    sg = object.__new__(ShowdownGame)
+    sg.battle_format = "gen9randombattle"
+    sg._last_chosen_action = ""
+    sg._battle_log = []
+    sg._last_events = []
+    sg._lock = DummyBattleGame()._lock
+
+    active = Pokemon(gen=9, species="charizard")
+    active.set_hp("100/100")
+    flamethrower = Move("flamethrower", gen=9)
+    active._moves["flamethrower"] = flamethrower
+
+    opponent = Pokemon(gen=9, species="mamoswine")
+    opponent.set_hp("100/100")
+    opponent._moves["iciclecrash"] = Move("iciclecrash", gen=9)
+
+    reserve = Pokemon(gen=9, species="volcarona")
+    reserve.set_hp("40/100")
+    battle = SimpleNamespace(
+        turn=3,
+        opponent_username="OppBot",
+        active_pokemon=active,
+        opponent_active_pokemon=opponent,
+        team={"charizard": active, "volcarona": reserve},
+        opponent_team={"mamoswine": opponent},
+        weather={},
+        fields={},
+        side_conditions={SideCondition.STEALTH_ROCK: 1, SideCondition.SPIKES: 1},
+        opponent_side_conditions={},
+        can_mega_evolve=False,
+        can_z_move=False,
+        can_tera=False,
+        force_switch=False,
+        trapped=False,
+    )
+    labels = _build_label_map(
+        [SingleBattleOrder(flamethrower), SingleBattleOrder(reserve)]
+    )
+
+    observation = sg._format_battle(battle, labels)
+    assert "Entry hazard:" in observation
+    assert "CHẾT NGAY KHI ĐỔI" in observation
+    print("[OK] test_switch_hazard_death_warning_in_observation")
 
 
 def test_own_team_reserve_status_with_item_ability_status_and_fainted() -> None:
@@ -109,7 +198,11 @@ def test_own_team_reserve_status_with_item_ability_status_and_fainted() -> None:
     me = Pokemon(gen=9, species="weavile")
     me.set_hp("100/100")
     icicle = Move("iciclecrash", gen=9)
+    ice_shard = Move("iceshard", gen=9)
     me._moves["iciclecrash"] = icicle
+    me._moves["iceshard"] = ice_shard
+    from poke_env.battle.pokemon_type import PokemonType
+    me._terastallized_type = PokemonType.FIRE
 
     scizor = Pokemon(gen=9, species="scizor")
     scizor.set_hp("75/100")
@@ -139,10 +232,16 @@ def test_own_team_reserve_status_with_item_ability_status_and_fainted() -> None:
         can_z_move=False,
         can_tera=False,
     )
-    lmap = _build_label_map([SingleBattleOrder(icicle), SingleBattleOrder(scizor)])
+    lmap = _build_label_map(
+        [SingleBattleOrder(icicle), SingleBattleOrder(ice_shard), SingleBattleOrder(scizor)]
+    )
     obs_text = sg._format_battle(battle, lmap)
 
     assert "Dự bị đội ta (còn 2/3 sống):" in obs_text
+    assert "Tera type: FIRE" in obs_text
+    assert "Ưu tiên +1" in obs_text
+    assert "Speed địch ước tính:" in obs_text
+    assert "UNCERTAIN (item ẩn; có thể Scarf)" in obs_text
     assert "scizor 75% (BUG/STEEL)" in obs_text
     assert "TT: PAR" in obs_text
     assert "Item: heavydutyboots" in obs_text
@@ -240,7 +339,7 @@ def test_group_a_observation_strategic_context() -> None:
     assert "Địch Tera: CHƯA DÙNG (còn bài tẩy)" in obs_text
 
     from poke_env.battle.pokemon_type import PokemonType
-    from src.showdown_game import _extract_protocol_failure_events
+    from src.battle.protocol import _extract_protocol_failure_events
     from src.tactical_engine import classify_own_team_roles
 
     excadrill._terastallized_type = PokemonType.WATER
@@ -275,6 +374,8 @@ def test_group_a_observation_strategic_context() -> None:
 if __name__ == "__main__":
     test_compact_short_term_memory_drops_subgoal_and_obs_copy()
     test_compact_scouting_sheet_fainted_and_dedup()
+    test_phase1_hp_priority_and_speed_uncertainty()
+    test_switch_hazard_death_warning_in_observation()
     test_own_team_reserve_status_with_item_ability_status_and_fainted()
     test_group_a_observation_strategic_context()
     print("ALL COMPACT MEMORY & TEAM STATUS TESTS PASSED!")

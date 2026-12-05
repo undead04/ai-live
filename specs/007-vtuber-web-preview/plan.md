@@ -40,4 +40,3 @@ Nâng cấp `LivePreviewServer` (`src/preview.py`) thành Web Broadcast Studio 1
 2. `.venv\Scripts\python -m compileall -q src colab_ai_server.py tests scripts`
 3. Chạy toàn bộ 7 suite test (`test_core`, `test_battle_knowledge`, `test_kb_anti_poisoning`, `test_ability_item_knowledge`, `test_battle_session_scouting`, `test_agent_trace_verify`, `test_preview_broadcast`).
 4. Kiểm tra live `http://localhost:8080` bằng `browser` subagent (Model `"flash"`).
-5. Chạy `.venv\Scripts\python scripts\gen_map.py`.

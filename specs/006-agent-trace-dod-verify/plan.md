@@ -53,4 +53,3 @@ Hoàn thiện hạ tầng Trace – DoD – Verify cho AI Agent:
 2. Chạy đủ 6 suite unit test (`test_core`, `test_battle_knowledge`, `test_kb_anti_poisoning`, `test_ability_item_knowledge`, `test_battle_session_scouting`, `test_agent_trace_verify`).
 3. Smoke test `eval_battles.py --game dummy --mock --battles 3 --reset-kb --verify` + `verify_agent.py`.
 4. Smoke test Showdown nếu cổng `8000` đang mở.
-5. Chạy `.venv\Scripts\python scripts\gen_map.py`.

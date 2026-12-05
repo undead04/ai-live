@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -41,6 +41,7 @@ class _ScriptedLLMClient(BaseLLMClient):
         enable_thinking: bool = False,
         max_tokens: int = 256,
         tier: str = "fast",
+        output_schema: Optional[Dict[str, Any]] = None,
     ) -> LLMResult:
         item = self._payloads[min(self._idx, len(self._payloads) - 1)]
         self._idx += 1
@@ -49,7 +50,11 @@ class _ScriptedLLMClient(BaseLLMClient):
 
 
 def test_start_episode_and_memory_roundtrip() -> None:
-    agent = GameAgent(llm=_ScriptedLLMClient([{"thought": "Ok", "action": "move:a", "subgoal": "G1"}]))
+    agent = GameAgent(
+        llm=_ScriptedLLMClient(
+            [{"thought": "Mở màn tốt.", "action": "move:a", "subgoal": "G1"}]
+        )
+    )
     agent.memory.grand_goal = "Win all"
     agent.decide("Obs", ["move:a", "move:b"])
     assert len(agent.memory.session_turns) == 1
@@ -104,10 +109,10 @@ def test_scouting_sheet_and_randbats() -> None:
     assert "roughskin" in line
     assert "Chiêu đã lộ: earthquake" in line
     assert "Set khả dĩ:" in line
-    assert "stealthrock" in line and "scaleshot" in line
-    # Revealed move must not be repeated in "Chiêu có thể:"
-    cand_part = line.split("Chiêu có thể:", 1)[1].split("|", 1)[0]
+    assert "stealthrock" in line
+    cand_part = line.split("Likely Randbats moves (chưa lộ):", 1)[1].split("|", 1)[0]
     assert "earthquake" not in cand_part
+    assert len([move for move in cand_part.split(",") if move.strip()]) <= 5
 
     sheet = format_scouting_sheet({"garchomp": garchomp}, garchomp, pikachu, randbats=True)
     assert sheet.startswith("SỔ TRINH SÁT ĐỊCH:")

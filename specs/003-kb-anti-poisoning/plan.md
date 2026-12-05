@@ -78,4 +78,3 @@ Loại bỏ vòng lặp tự khuếch đại ảo giác trong `SelfLearningKnowl
 2. `.venv\Scripts\python tests\test_core.py` → pass.
 3. `.venv\Scripts\python tests\test_battle_knowledge.py` → pass.
 4. `.venv\Scripts\python tests\test_kb_anti_poisoning.py` → pass.
-5. Regenerate `docs/architecture_map.html` via `scripts/gen_map.py`.

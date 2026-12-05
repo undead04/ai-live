@@ -10,7 +10,7 @@ Tài liệu mô tả toàn bộ cấu trúc dữ liệu (dataclasses), hợp đ�
 | :--- | :--- | :--- |
 | **Video & Audio** | `width`, `height`, `fps`, `video_bitrate`, `audio_sample_rate`, `audio_bitrate` | `1280`, `720`, `30`, `"2500k"`, `44100`, `"128k"` |
 | **Stream Mode** | `mode`, `enable_preview`, `preview_port`, `capture_web_preview`, `dry_run_output`, `subtitle_vi_path`, `youtube_rtmp_base`, `stream_key` | `STREAM_MODE="preview"`, `ENABLE_PREVIEW="1"`, `PREVIEW_PORT="8080"`, `CAPTURE_WEB_PREVIEW="1"`, `DRY_RUN_OUTPUT="output_preview.mp4"`, `SUBTITLE_VI_PATH=""`, `YOUTUBE_STREAM_KEY` |
-| **Persistence & RL** | `memory_path`, `knowledge_db_path`, `no_llm`, `use_neural_policy`, `neural_model_path`, `enable_neural_training`, `trace_path`, `auto_save_interval_sec`, `max_history_items` | `AI_MEMORY_PATH="saves/ai_memory.json"`, `AI_KNOWLEDGE_DB_PATH="saves/knowledge.db"`, `NO_LLM="0"`, `USE_NEURAL_POLICY="0"`, `NEURAL_MODEL_PATH="saves/tactical_nn.pt"`, `ENABLE_NEURAL_TRAINING="0"`, `180`, `8` |
+| **Persistence** | `memory_path`, `knowledge_db_path`, `trace_path`, `auto_save_interval_sec`, `max_history_items` | `AI_MEMORY_PATH="saves/ai_memory.json"`, `AI_KNOWLEDGE_DB_PATH="saves/knowledge.db"`, `180`, `8` |
 | **Game Backend** | `game_backend`, `showdown_format`, `showdown_opponent`, `showdown_server_url`, `showdown_username`, `showdown_password`, `showdown_team_path`, `showdown_turn_timeout_sec`, `showdown_ladder_cooldown_sec`, `showdown_max_battles` | `GAME_BACKEND="dummy"`, `SHOWDOWN_FORMAT="gen9randombattle"`, `SHOWDOWN_OPPONENT="heuristic"`, `ws://localhost:8000/showdown/websocket`, `45.0`, `3.0`, `0` |
 | **AI & LLM** | `colab_api_url`, `vllm_api_url`, `vllm_smart_api_url`, `model_id`, `smart_model_id`, `max_vision_pixels`, `use_mock_ai`, `use_local_transformers`, `adaptive_thinking`, `always_thinking`, `think_interval_sec` | `AI_MODEL_ID="Qwen/Qwen3.5-4B"`, `ADAPTIVE_THINKING="1"`, `ALWAYS_THINKING="0"`, `MAX_VISION_PIXELS=92160` (`320*288`), `THINK_INTERVAL_SEC="0.15"` |
 
@@ -41,7 +41,7 @@ class AgentDecision:
     thought: str               # Bình luận/giải thích ngắn
     action: str                # Hành động hợp lệ đã khớp với legal_actions
     subgoal: str = ""          # Mục tiêu chiến thuật trước mắt (tùy chọn)
-    model: str = ""            # Tên model hoặc nhãn bộ não ('RL-NEURAL', 'RL-FAST', ...)
+    model: str = ""            # Tên LLM hoặc nhãn action bị ép buộc
     used_thinking: bool = False
     raw: str = ""              # Chuỗi JSON thô từ LLM
     used_fallback: bool = False
@@ -116,7 +116,7 @@ Endpoint `POST /chat` trên Colab Server nhận `ChatRequest`:
 
 ---
 
-## 5. Lưu trữ thống kê & Checkpoint Deep RL (`saves/knowledge.db`, `saves/tactical_nn.pt`)
+## 5. Lưu trữ thống kê trận đấu (`saves/knowledge.db`)
 
 ### Bảng SQLite `battles` (`BattleStatsStore` — `src/knowledge.py`)
 
@@ -130,8 +130,4 @@ CREATE TABLE IF NOT EXISTS battles (
     created_at REAL NOT NULL
 );
 ```
-
-### Checkpoint Deep RL (`TacticalNeuralPolicy` — `src/tactical_nn.py`)
-Lưu tại `saves/tactical_nn.pt` (PyTorch `torch.save` atomic replace), gồm:
-- `model_state_dict`, `best_state_dict`, `window_best_state_dict`, `optimizer_state_dict` (mạng Residual Actor-Critic `hidden_dim = 96` trên `ACTION_FEATURE_DIM = 38` đặc trưng mỗi nước đi, `max_delta = 45.0`).
-- Metadata tiến hóa: `generation`, `trained_battles`, `best_generation`, `best_win_rate`, `best_domain`, `window_domain`, `window_best_win_rate`, `window_best_generation`, `last_loss`, `recent_outcomes` (cửa sổ 20 trận cô lập theo domain dùng cho Auto-Rollback khi tụt win-rate quá `rollback_margin = 0.15`).
+  `BattleStatsStore` is the only persistent store for completed battle outcomes.

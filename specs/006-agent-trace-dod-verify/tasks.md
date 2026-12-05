@@ -24,4 +24,4 @@ description: "Checklist triển khai Spec 006 — Trace Chuẩn Hóa, DoD & Veri
 
 - [x] T006 [US1][US2][US3] Tạo `tests/test_agent_trace_verify.py` kiểm tra decision flags, JSONL trace logger & no-op, và các gate Pass/Fail của `verify_agent.py`
 - [x] T007 [P] [US4] Tạo `docs/architecture/dod-ai-agent.md` và `docs/architecture/decisions/ADR-007-agent-trace-and-dod-verification.md`; cập nhật `README.md`, `data-models.md`, `tech-stack.md`, `modules/{agent-and-memory,streaming-pipeline}.md`
-- [x] T008 Chạy toàn bộ verification gates (`compileall`, 6 bộ unit test, smoke test `eval_battles.py --verify`, `verify_agent.py`, `gen_map.py`) và cập nhật trạng thái Spec 006
+- [x] T008 Chạy toàn bộ verification gates (`compileall`, 6 bộ unit test, smoke test `eval_battles.py --verify`, `verify_agent.py`) và cập nhật trạng thái Spec 006

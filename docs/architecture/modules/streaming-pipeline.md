@@ -5,12 +5,12 @@ Nhóm module này chịu trách nhiệm điều phối vòng lặp 30fps, dựng
 ---
 
 ## 1. [src/config.py](../../../src/config.py)
-- **`StreamConfig`**: Dataclass đọc toàn bộ cấu hình từ biến môi trường (`STREAM_MODE`, `YOUTUBE_STREAM_KEY`, `GAME_BACKEND`, `COLAB_API_URL`, `PREVIEW_PORT`, `CAPTURE_WEB_PREVIEW`, `POST_BATTLE_DELAY_SEC`, `NO_LLM`, `USE_NEURAL_POLICY`, `NEURAL_MODEL_PATH`, `ENABLE_NEURAL_TRAINING`, `SUBTITLE_VI_PATH`, `AI_MEMORY_PATH`, `AI_KNOWLEDGE_DB_PATH`, v.v.).
+- **`StreamConfig`**: Dataclass đọc cấu hình từ biến môi trường (`STREAM_MODE`, `YOUTUBE_STREAM_KEY`, `GAME_BACKEND`, `COLAB_API_URL`, `PREVIEW_PORT`, `CAPTURE_WEB_PREVIEW`, `POST_BATTLE_DELAY_SEC`, `SUBTITLE_VI_PATH`, `AI_MEMORY_PATH`, `AI_KNOWLEDGE_DB_PATH`, v.v.).
 
 ## 2. [src/main.py](../../../src/main.py)
-- Điểm vào CLI (`python -m src.main`) với các cờ `--mock`, `--game dummy|showdown`, `--opponent`, `--server`, `--colab-url`, `--no-llm`, `--use-nn`, `--rl-train`, `--rl-only`, `--thinking`, `--no-thinking`, `--mode`, `--output`, `--subtitle-vi`, `--max-seconds`, `--trace`.
-- Khởi tạo `StreamConfig`, `BaseGame`, `BattleStatsStore`, `TacticalNeuralPolicy` (nếu bật `--use-nn`/`--rl-train`), `BaseLLMClient`, `GameAgent`, `AgentTraceLogger`, `StreamRenderer`, `LivePreviewServer`, `BrowserPreviewCapture`, `SubtitleExporter`, `FFmpegStreamer`.
-- Vòng lặp chính duy trì tốc độ khung hình `30fps`, chạy `think_worker` ở thread nền (Smart Router: `--no-llm` / `fast_path_action` / `agent.decide()`, cập nhật `rl_trajectory` nếu bật `--rl-train`, bắn bình luận Stream 2 bất đồng bộ, chờ hoạt ảnh kết trận rồi mới `reset()`).
+- Điểm vào CLI (`python -m src.main`) với các cờ `--mock`, `--game dummy|showdown`, `--opponent`, `--server`, `--colab-url`, `--thinking`, `--no-thinking`, `--mode`, `--output`, `--subtitle-vi`, `--max-seconds`, `--trace`.
+- Khởi tạo `StreamConfig`, `BaseGame`, `BattleStatsStore`, `BaseLLMClient`, `GameAgent`, `AgentTraceLogger`, `StreamRenderer`, `LivePreviewServer`, `BrowserPreviewCapture`, `SubtitleExporter`, `FFmpegStreamer`.
+- Vòng lặp chính duy trì tốc độ khung hình `30fps`, chạy `think_worker` ở thread nền; lượt có nhiều action đi qua `agent.decide()`, action duy nhất được thực thi trực tiếp, Stream 2 bình luận bất đồng bộ, và hoạt ảnh kết trận được giữ trước khi `reset()`.
 
 ## 3. [src/renderer.py](../../../src/renderer.py)
 - **`StreamRenderer`**: Ghép khung hình game (`640×480`) cùng tiêu đề, badge `LIVE`, thẻ suy nghĩ AI, mục tiêu chiến thuật, lịch sử nước đi và thanh telemetry thành ảnh RGB `1280×720`.

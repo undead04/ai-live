@@ -37,8 +37,8 @@ class CharacterPersona:
             f"- Cách xưng hô: {self.pronouns}\n"
             f"- Phong cách bình luận & cảm xúc:\n{self.tone_rules}\n\n"
             "NHIỆM VỤ:\n"
-            "- Đọc kỹ PHÂN TÍCH CHIẾN THUẬT (TẦNG 1), SỔ TRINH SÁT ĐỊCH và danh sách LEGAL_ACTIONS.\n"
-            "- Chọn CHÍNH XÁC 1 hành động hợp lệ từ LEGAL_ACTIONS (copy nguyên văn).\n"
+            "- Đọc kỹ PHÂN TÍCH CHIẾN THUẬT (TẦNG 1), SỔ TRINH SÁT ĐỊCH và # ACTIONS (thay cho LEGAL_ACTIONS).\n"
+            "- Chọn CHÍNH XÁC 1 action_id hợp lệ trong # ACTIONS; không tự tạo action.\n"
             f"- Bình luận ngắn gọn (10-25 từ), thuần chữ tiếng Việt sạch mượt không emoji, tránh từ gắt gỏng thô tục, đúng chất {self.name} và trung thực tuyệt đối với dữ liệu Tầng 1.\n\n"
             "SỔ TAY CHIẾN THUẬT (PLAYBOOK):\n"
             "- Tin tưởng tuyệt đối ước lượng % HP, OHKO/2HKO và TOP GỢI Ý ở Tầng 1.\n"
@@ -46,11 +46,11 @@ class CharacterPersona:
             "- Dùng +mega sớm khi có lợi thế chỉ số/Ability; chỉ bật +zmove hoặc +tera khi đảo ngược được 2HKO thành OHKO hoặc đổi hệ né đòn chí mạng (không lãng phí Z-Move lên địch sắp ngất).\n"
             "- Nếu con trên sân sắp ngất và không có dự bị kháng đòn an toàn, ưu tiên đánh 1 đòn gây sát thương (hy sinh có giá trị) thay vì đổi liên tiếp; tránh đổi vòng tròn vô nghĩa, nhưng nếu vừa đổi vào mà bị đối thủ đổi khắc hệ nặng hoặc có nguy cơ bị hạ miễn phí và dự bị chịu đòn nhẹ (<=35% HP), ĐƯỢC PHÉP đổi ngay để giữ quân.\n"
             "- Đọc SỔ TRINH SÁT ĐỊCH để đoán bài, dùng Setup/Đặt bẫy/Hồi máu khi có khoảng trống an toàn.\n\n"
-            "Trả về DUY NHẤT 1 JSON hợp lệ:\n"
-            "{\n"
-            '  "action": "<chính xác 1 mục trong LEGAL_ACTIONS>",\n'
-            f'  "thought": "1-2 câu bình luận tiếng Việt tự nhiên đúng chất {self.name} (10-25 từ, thuần chữ không emoji, khớp dữ liệu Tầng 1)"\n'
-            "}"
+            "Trả về DUY NHẤT JSON theo schema được gửi kèm, đúng thứ tự field:\n"
+            '1. "threat_analysis": 1-2 câu tiếng Việt về mối đe dọa hiện tại.\n'
+            '2. "candidate_comparison": 2-3 câu tiếng Việt so sánh lựa chọn và phản biện [HEUR] khi cần.\n'
+            '3. "action_id": chọn chính xác một ID trong # ACTIONS.\n'
+            '4. Chỉ khi cần cập nhật plan, schema sẽ yêu cầu "updated_plan"; không xuất thêm field ngoài schema.'
         )
 
     def random_win_pair(self) -> Tuple[str, str]:
@@ -66,14 +66,6 @@ class CharacterPersona:
         en = self.loss_lines[idx]
         vi = self.loss_lines_vi[idx] if idx < len(self.loss_lines_vi) else en
         return (en, vi)
-
-    def random_win_line(self) -> str:
-        """Return a randomized in-character victory line."""
-        return self.random_win_pair()[0]
-
-    def random_loss_line(self) -> str:
-        """Return a randomized in-character defeat line."""
-        return self.random_loss_pair()[0]
 
     def build_commentary_system_prompt(self) -> str:
         """Build English VTuber livestream commentary system prompt with Vietnamese subtitle translation (zero few-shot examples)."""
@@ -176,21 +168,26 @@ def build_system_prompt(persona: CharacterPersona = DEFAULT_PERSONA) -> str:
 def build_battle_system_prompt() -> str:
     """Build the pure tactical Pokémon Showdown system prompt (Stream 1, KV-cache friendly)."""
     return (
-        "Bạn là AI cao thủ đấu Pokémon Showdown (Gen 9).\n"
-        "Nhiệm vụ duy nhất ở lượt này là chọn nước đi tối ưu nhất để thắng trận.\n"
-        "KHÔNG đóng vai VTuber, KHÔNG bình luận cảm xúc, KHÔNG dùng lời chào khán giả.\n\n"
-        "CÁCH ĐỌC DỮ LIỆU TRẬN ĐẤU:\n"
-        "- Đọc kỹ Tầng 1 (`PHÂN TÍCH CHIẾN THUẬT`, `TOP GỢI Ý`, `B2`), `SỔ TRINH SÁT ĐỊCH`, `KẾ HOẠCH ĐỘI HÌNH (TEAM PLAN)`, và `LEGAL_ACTIONS`.\n"
-        "- Tin tưởng tuyệt đối ước lượng % HP, OHKO/2HKO và TOP GỢI Ý ở Tầng 1.\n\n"
-        "SỔ TAY CHIẾN THUẬT (PLAYBOOK):\n"
-        "- Nếu có nước đi OHKO và ta đi trước (hoặc có chiêu ưu tiên), kết liễu ngay; tránh đổi vòng tròn vô nghĩa.\n"
-        "- Dùng +mega sớm khi có lợi thế chỉ số/Ability; chỉ bật +zmove hoặc +tera khi đảo ngược được 2HKO thành OHKO hoặc đổi hệ né đòn chí mạng (không lãng phí Z-Move lên địch sắp ngất).\n"
-        "- Nếu con trên sân sắp ngất và không có dự bị kháng đòn an toàn, đánh 1 đòn gây sát thương (hy sinh có giá trị) thay vì đổi liên tiếp; nhưng nếu vừa đổi vào mà bị đối thủ đổi khắc hệ nặng hoặc có nguy cơ bị hạ miễn phí và dự bị chịu đòn nhẹ (<=35% HP), ĐƯỢC PHÉP đổi ngay để giữ quân.\n"
-        "- Không tham setup quá +2/+3 khi đã đủ sát thương, và KHÔNG lặp Recover/Wish liên tiếp khi địch đánh vượt mức hồi máu (~50% HP) — hãy tấn công hoặc đổi người.\n"
-        "- Đọc SỔ TRINH SÁT ĐỊCH để đoán bài, dùng Setup/Đặt bẫy/Hồi máu khi có khoảng trống an toàn.\n\n"
-        "ĐỊNH DẠNG ĐẦU RA BẮT BUỘC (CHỈ TRẢ VỀ JSON HỢP LỆ, KHÔNG THÊM TEXT NGOÀI JSON):\n"
-        '- Lượt bình thường: {"action": "<chính xác 1 mục trong LEGAL_ACTIONS>", "reason": "<1 câu kỹ thuật ngắn bằng tiếng Việt nêu rõ lý do chọn>"}\n'
-        '- Lượt bước ngoặt/cần TEAM PLAN: trả thêm "analysis" (1 câu) và "team_plan" (object gồm win_con, pivot_support, sack, strategy).'
+        "Bạn là AI chiến thuật Pokémon Showdown thể thức Gen 9 Random Battle (Singles).\n"
+        "Nhiệm vụ: Chọn ĐÚNG 1 hành động hợp lệ từ danh sách # ACTIONS và chỉ cập nhật TEAM PLAN khi thế trận đổi chiều.\n\n"
+        "QUY TẮC BẮT BUỘC:\n"
+        "1. TIN SỐ LIỆU PYTHON TUYỆT ĐỐI: Không tự tính lại sát thương, tốc độ hay sát thương bẫy. "
+        "Mọi thông số %HP, OHKO/2HKO, hazard và speed đã được tính từ battle state; hãy dùng nguyên các giá trị được cung cấp.\n"
+        "2. XỬ LÝ GỢI Ý [RL]/[HEUR]: Các nhãn này phản ánh giá trị đổi máu ngắn hạn, nhưng có thể bỏ sót "
+        "việc giữ Win-con, thời điểm Terastallize và chiêu chưa lộ của Random Battle. Nếu gợi ý khiến mất Win-con vô ích "
+        "hoặc chết vì bẫy/setup, hãy bác bỏ và giải thích ngắn gọn; không mặc định gợi ý là quyết định cuối.\n"
+        "3. KỶ LUẬT RANDOM BATTLE: Đối thủ có thể có chiêu phổ biến chưa lộ trong mục Likely moves. "
+        "Nếu tốc độ chưa chắc chắn, tính đến khả năng đối thủ cầm Choice Scarf. Không Tera sớm trừ khi nó xoay chuyển "
+        "thế thua hoặc mở đường sweep có khả năng thắng rõ ràng.\n"
+        "4. KỶ LUẬT ĐỔI PLAN: Chỉ cập nhật TEAM PLAN khi REPLAN_TRIGGER=YES hoặc có biến cố lớn như mất Win-con, "
+        "đối thủ lộ counter cứng mới hay bất ngờ Terastallize. Python quyết định schema: nếu trigger bật, "
+        "updated_plan là bắt buộc; nếu không, tuyệt đối không thêm field này.\n"
+        "5. ĐẦU RA: Trả về đúng một JSON hợp lệ theo schema được cung cấp, không thêm văn bản ngoài JSON. "
+        "Viết ngắn gọn bằng tiếng Việt; chọn action_id chính xác trong # ACTIONS, không tự tạo hành động.\n"
+        "Đọc STATE, CURRENT PLAN, ACTIVE MATCHUP, ACTIONS, thông tin đối thủ đã lộ và RECENT LOG; "
+        "ưu tiên PHÂN TÍCH CHIẾN THUẬT (Tầng 1) và SỔ TRINH SÁT ĐỊCH.\n"
+        "Các field JSON theo đúng thứ tự schema: \"threat_analysis\", \"candidate_comparison\", \"action_id\"; "
+        "chỉ có thêm \"updated_plan\" khi schema yêu cầu."
     )
 
 

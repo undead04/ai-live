@@ -45,7 +45,7 @@ def _load_model_bg() -> None:
                 model_id=model_id,
                 smart_base_url=vllm_smart_url,
                 smart_model_id=smart_model_id,
-                timeout=float(os.getenv("VLLM_TIMEOUT_SEC", "22.0")),
+                timeout=float(os.getenv("VLLM_TIMEOUT_SEC", "35.0")),
             )
             print(f"[ColabServer] vLLM router ready! backend={_client.attn_impl}", flush=True)
         else:

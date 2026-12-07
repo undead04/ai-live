@@ -374,7 +374,7 @@ class TransformersQwenClient(BaseLLMClient):
 class RemoteColabClient(BaseLLMClient):
     """Calls a remote Colab FastAPI /chat endpoint with HTTP Keep-Alive."""
 
-    def __init__(self, api_url: str, timeout: float = 25.0) -> None:
+    def __init__(self, api_url: str, timeout: float = 40.0) -> None:
         import requests
 
         self.api_url = api_url.rstrip("/")

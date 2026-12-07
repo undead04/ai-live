@@ -296,7 +296,7 @@ def test_remote_colab_forwards_output_schema_and_surfaces_timeout() -> None:
     client._local.session = ok_session
     res = client.chat([], output_schema=schema, max_tokens=450)
     assert res.text == '{"action_id":"m1"}'
-    assert ok_session.kwargs["timeout"] == 25.0
+    assert ok_session.kwargs["timeout"] == 40.0
     assert ok_session.kwargs["json"]["output_schema"] == schema
 
     err_session = _Session(_TimeoutErrorResponse())

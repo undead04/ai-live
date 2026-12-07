@@ -340,7 +340,7 @@ def test_group_a_observation_strategic_context() -> None:
 
     from poke_env.battle.pokemon_type import PokemonType
     from src.battle.protocol import _extract_protocol_failure_events
-    from src.tactical_engine import classify_own_team_roles
+    from src.tactics.analysis import classify_own_team_roles
 
     excadrill._terastallized_type = PokemonType.WATER
     scizor._terastallized_type = PokemonType.FIRE

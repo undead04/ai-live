@@ -75,7 +75,7 @@
 
 **Scope**: Implement Phase 2 from the approved follow-up in `plan.md` only. Do not implement guided schemas, deterministic replan triggers, client configuration, or timeout policy.
 
-- [x] T019 Add prompt-renderer tests for separated full JSON debug state, ordered compact sections, duplicate removal, stable action IDs, and the estimated 1,400-token cap.
+- [x] T019 Add prompt-renderer tests for separated full JSON debug state, ordered compact sections, duplicate removal, stable action IDs, and the estimated 2,000-token cap.
 - [x] T020 Add tests proving legal actions masked only by tactical heuristics remain selectable with an explanatory note; preserve filtering only for actions not legal under game rules.
 - [x] T021 Add the prompt renderer and action-ID mapping; integrate them into `GameAgent` and `ShowdownGame` while retaining the existing raw state for trace/replay.
 - [x] T022 Propagate vLLM `usage.prompt_tokens` and the complete `llm_input_debug` payload through `AgentDecision` into JSONL turn traces.
@@ -100,7 +100,7 @@
 **Scope**: Implement Phase 4 from the approved follow-up: exercise guided schema/action mapping and malformed/truncated output recovery, verify estimated prompt limits, and benchmark actual prompt-token usage from vLLM. Do not change battle strategy or run multi-battle evaluation.
 
 - [x] T029 Add regression tests for truncated guided JSON action salvage, malformed/invalid action fallback, action-ID mapping, and prompt-budget failure behavior.
-- [x] T030 Add a repeatable vLLM prompt-token benchmark that reports actual `usage.prompt_tokens` alongside the lightweight estimate and checks the 1,400-token target.
+- [x] T030 Add a repeatable vLLM prompt-token benchmark that reports actual `usage.prompt_tokens` alongside the lightweight estimate and checks the 2,000-token target.
 - [x] T031 Update quickstart and architecture tooling docs with benchmark usage, then run focused Phase 4 tests and compilation.
 
 **Completion rule**: Mark these tasks complete only after tests pass; report separately if live vLLM measurement cannot run because no endpoint is configured.

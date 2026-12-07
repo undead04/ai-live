@@ -6,8 +6,37 @@ import re
 from typing import Any, Dict, List, Optional, Sequence
 
 
-PROMPT_TOKEN_BUDGET = 1400
+PROMPT_TOKEN_BUDGET = 2800
 MESSAGE_OVERHEAD_TOKENS = 8
+
+
+def build_battle_system_prompt() -> str:
+    """Build the pure tactical Pokémon Showdown system prompt (KV-cache friendly)."""
+    return (
+        "Bạn là AI chiến thuật Pokémon Showdown thể thức Gen 9 Random Battle (Singles).\n"
+        "Nhiệm vụ: Chọn ĐÚNG 1 hành động hợp lệ từ danh sách # ACTIONS và chỉ cập nhật TEAM PLAN khi thế trận đổi chiều.\n\n"
+        "QUY TẮC BẮT BUỘC:\n"
+        "1. TIN SỐ LIỆU PYTHON TUYỆT ĐỐI: Không tự tính lại sát thương, tốc độ hay sát thương bẫy. "
+        "Mọi thông số %HP, OHKO/2HKO, hazard và speed đã được tính từ battle state; hãy dùng nguyên các giá trị được cung cấp.\n"
+        "2. XỬ LÝ GỢI Ý [RL]/[HEUR]: Các nhãn này phản ánh giá trị đổi máu ngắn hạn, nhưng có thể bỏ sót "
+        "việc giữ Win-con, thời điểm Terastallize và chiêu chưa lộ của Random Battle. Nếu gợi ý khiến mất Win-con vô ích "
+        "hoặc chết vì bẫy/setup, hãy bác bỏ và giải thích ngắn gọn; không mặc định gợi ý là quyết định cuối.\n"
+        "3. KỶ LUẬT RANDOM BATTLE: Đối thủ có thể có chiêu phổ biến chưa lộ trong mục Likely moves. "
+        "Nếu tốc độ chưa chắc chắn, tính đến khả năng đối thủ cầm Choice Scarf. Không Tera sớm trừ khi nó xoay chuyển "
+        "thế thua hoặc mở đường sweep có khả năng thắng rõ ràng.\n"
+        "4. KỶ LUẬT ĐỔI PLAN: Chỉ cập nhật TEAM PLAN khi REPLAN_TRIGGER=YES hoặc có biến cố lớn như mất Win-con, "
+        "đối thủ lộ counter cứng mới hay bất ngờ Terastallize. Python quyết định schema: nếu trigger bật, "
+        "updated_plan là bắt buộc; nếu không, tuyệt đối không thêm field này.\n"
+        "5. ĐẦU RA: Trả về đúng một JSON hợp lệ theo schema được cung cấp, không thêm văn bản ngoài JSON. "
+        "Viết ngắn gọn bằng tiếng Việt; chọn action_id chính xác trong # ACTIONS, không tự tạo hành động.\n"
+        "Đọc STATE, CURRENT PLAN, ACTIVE MATCHUP, ACTIONS, thông tin đối thủ đã lộ và RECENT LOG; "
+        "ưu tiên PHÂN TÍCH CHIẾN THUẬT (Tầng 1) và SỔ TRINH SÁT ĐỊCH.\n"
+        "Các field JSON theo đúng thứ tự schema: \"threat_analysis\", \"candidate_comparison\", \"action_id\"; "
+        "chỉ có thêm \"updated_plan\" khi schema yêu cầu."
+    )
+
+
+BATTLE_SYSTEM_PROMPT: str = build_battle_system_prompt()
 
 
 @dataclass
@@ -175,7 +204,15 @@ def _parse_observation(
         if stripped.startswith(("KẾ HOẠCH", "PHÂN TÍCH VAI TRÒ")):
             sections["plan"].append(stripped)
             continue
-        if stripped.startswith(("PHÂN TÍCH", "TẦNG 1", "- TOP GỢI Ý:", "- DỰ BÁO", "- Lưu ý:", "- Đã ẩn")):
+        if stripped.startswith("- TOP GỢI Ý:") and action_candidates:
+            used.add(index)
+            for top_index in range(index + 1, len(lines)):
+                top_line = lines[top_index].strip()
+                if not re.match(r"^\d+\.", top_line):
+                    break
+                used.add(top_index)
+            continue
+        if stripped.startswith(("PHÂN TÍCH", "TẦNG 1", "- TOP GỢI Ý:", "- DỰ BÁO", "- Lưu ý:", "- Đã ẩn", "- Cảnh báo")):
             sections["matchup"].append(stripped)
             continue
         if stripped.startswith("*"):
@@ -330,8 +367,13 @@ def render_prompt(
     def total_tokens() -> int:
         return system_tokens + estimate_tokens(user_prompt) + MESSAGE_OVERHEAD_TOKENS
 
-    # Trim low-priority context first; every legal action ID and its raw action label remain intact.
-    for key in ("recent", "bench", "plan", "matchup", "state"):
+    # Trim low-priority context first; keep Team Plan protected when replanning.
+    trim_order = (
+        ("recent", "matchup", "bench", "state", "plan")
+        if needs_replan
+        else ("recent", "matchup", "bench", "plan", "state")
+    )
+    for key in trim_order:
         while total_tokens() > max_tokens and sections[key]:
             content = "\n".join(sections[key])
             excess = total_tokens() - max_tokens
@@ -343,9 +385,17 @@ def render_prompt(
                 sections[key] = [content + " ...[trimmed]"]
             user_prompt = compose()
 
+    if total_tokens() > max_tokens and sections["actions"]:
+        sections["actions"] = [
+            f"- {action_id} | {action}"
+            for action_id, action in action_id_map.items()
+        ]
+        user_prompt = compose()
+
     if total_tokens() > max_tokens:
         raise ValueError(
-            f"Legal action IDs and static system prompt exceed the {max_tokens}-token budget."
+            f"Required prompt content exceeds the {max_tokens}-token budget, "
+            "even after trimming context and action details."
         )
 
     metadata = {

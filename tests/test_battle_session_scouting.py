@@ -21,7 +21,6 @@ from src.battle_scouting import (
     snapshot_opponent_team,
 )
 from src.game import DummyBattleGame
-from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, LLMResult
 
 
@@ -74,25 +73,6 @@ def test_start_episode_and_memory_roundtrip() -> None:
     assert restored.episode_id == "battle-gen9-100"
     assert restored.step_count == 1
     print("[OK] test_start_episode_and_memory_roundtrip")
-
-
-def test_battle_stats_recording() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        store = BattleStatsStore(os.path.join(tmpdir, "stats.db"))
-        try:
-            agent = GameAgent(
-                llm=_ScriptedLLMClient([{"thought": "Giữ chủ lực.", "action": "move:protect"}]),
-                stats_store=store,
-            )
-            agent.decide("Turn 1", ["move:protect"])
-            agent.learn_from_result("Thua sau 10 lượt", won=False)
-            agent.decide("Turn 1", ["move:protect"])
-            agent.learn_from_result("Thắng sau 8 lượt", won=True)
-            st = store.get_battle_stats("battle")
-            assert st["total"] == 2 and st["wins"] == 1 and st["losses"] == 1
-        finally:
-            store.close()
-    print("[OK] test_battle_stats_recording")
 
 
 def test_scouting_sheet_and_randbats() -> None:
@@ -170,7 +150,6 @@ def test_dummy_battle_game_session_hooks() -> None:
 
 if __name__ == "__main__":
     test_start_episode_and_memory_roundtrip()
-    test_battle_stats_recording()
     test_scouting_sheet_and_randbats()
     test_diff_opponent_reveals()
     test_missing_randbats_json_graceful_fallback()

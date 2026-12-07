@@ -10,7 +10,6 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from scripts.verify_agent import verify_run
 from src.agent import AgentDecision, GameAgent
-from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, LLMResult
 from src.trace import AgentTraceLogger
 
@@ -40,36 +39,27 @@ class _ScriptedLLMClient(BaseLLMClient):
 
 
 def test_agent_decision_fallback_and_retrieved_rules() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        kb = BattleStatsStore(os.path.join(tmpdir, "obs.db"))
-        try:
-            agent = GameAgent(
-                llm=_ScriptedLLMClient(
-                    [
-                        {"thought": "Đọc bài!", "action": "move:protect", "subgoal": "Giữ nhịp"},
-                        {"thought": "Đoán bừa", "action": "move:nonexistent"},
-                        "broken json {{{",
-                    ]
-                ),
-                stats_store=kb,
-            )
+    agent = GameAgent(
+        llm=_ScriptedLLMClient(
+            [
+                {"thought": "Đọc bài!", "action": "move:protect", "subgoal": "Giữ nhịp"},
+                {"thought": "Đoán bừa", "action": "move:nonexistent"},
+                "broken json {{{",
+            ]
+        ),
+    )
 
-            d1 = agent.decide("Fake Out Protect", ["move:protect", "switch:garchomp"])
-            assert d1.used_fallback is False
-            assert d1.action == "move:protect"
+    d1 = agent.decide("Fake Out Protect", ["move:protect", "switch:garchomp"])
+    assert d1.used_fallback is False
+    assert d1.action == "move:protect"
 
-            d2 = agent.decide("Turn 2", ["move:protect", "switch:garchomp"])
-            assert d2.used_fallback is True
-            assert d2.action == "move:protect"
+    d2 = agent.decide("Turn 2", ["move:protect", "switch:garchomp"])
+    assert d2.used_fallback is True
+    assert d2.action == "move:protect"
 
-            d3 = agent.decide("Turn 3", ["move:protect", "switch:garchomp"])
-            assert d3.used_fallback is True
-            assert d3.action == "move:protect"
-
-            agent.learn_from_result("Thắng trận 1", won=True)
-            assert kb.count() == 1
-        finally:
-            kb.close()
+    d3 = agent.decide("Turn 3", ["move:protect", "switch:garchomp"])
+    assert d3.used_fallback is True
+    assert d3.action == "move:protect"
     print("[OK] test_agent_decision_fallback_and_retrieved_rules")
 
 

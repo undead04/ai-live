@@ -1,0 +1,8 @@
+{
+  "name": "ai-live-smogon-calc",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@smogon/calc": "^0.9.0"
+  }
+}

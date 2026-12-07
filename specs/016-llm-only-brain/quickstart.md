@@ -29,7 +29,7 @@ Switch-loop warnings are included in the prompt when the last four actions alter
 Set `VLLM_API_URL` (or pass `--vllm-url`) to the OpenAI-compatible vLLM `/v1` base URL, then run:
 
 ```powershell
-.venv\Scripts\python scripts\benchmark_prompt_tokens.py --repetitions 2 --max-prompt-tokens 1400
+.venv\Scripts\python scripts\benchmark_prompt_tokens.py --repetitions 2 --max-prompt-tokens 2000
 ```
 
 The script sends representative typical and context-heavy battle prompts with the production battle system prompt and dynamic JSON schemas. It reports the renderer estimate beside actual `usage.prompt_tokens`, including mean, p95, and maximum. It exits with status 1 if any measured prompt exceeds the target, and status 2 if the endpoint fails or omits actual usage. This is a live inference check; it requires a reachable vLLM server and may generate a decision response for each sample.

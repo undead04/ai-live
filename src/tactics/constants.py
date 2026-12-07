@@ -3,45 +3,7 @@
 from typing import Dict
 from poke_env.battle.side_condition import SideCondition
 from poke_env.battle.status import Status
-from poke_env.battle.weather import Weather
 
-_TYPE_BOOST_ITEMS: Dict[str, str] = {
-    "silkscarf": "NORMAL",
-    "charcoal": "FIRE",
-    "mysticwater": "WATER",
-    "miracleseed": "GRASS",
-    "magnet": "ELECTRIC",
-    "nevermeltice": "ICE",
-    "blackbelt": "FIGHTING",
-    "poisonbarb": "POISON",
-    "softsand": "GROUND",
-    "sharpbeak": "FLYING",
-    "twistedspoon": "PSYCHIC",
-    "silverpowder": "BUG",
-    "hardstone": "ROCK",
-    "spelltag": "GHOST",
-    "dragonfang": "DRAGON",
-    "blackglasses": "DARK",
-    "metalcoat": "STEEL",
-    "fairyfeather": "FAIRY",
-    "flameplate": "FIRE",
-    "splashplate": "WATER",
-    "meadowplate": "GRASS",
-    "zapplate": "ELECTRIC",
-    "icicleplate": "ICE",
-    "fistplate": "FIGHTING",
-    "toxicplate": "POISON",
-    "earthplate": "GROUND",
-    "skyplate": "FLYING",
-    "mindplate": "PSYCHIC",
-    "insectplate": "BUG",
-    "stoneplate": "ROCK",
-    "spookyplate": "GHOST",
-    "dracoplate": "DRAGON",
-    "dreadplate": "DARK",
-    "ironplate": "STEEL",
-    "pixieplate": "FAIRY",
-}
 _SETUP_MOVES = {
     "swordsdance", "nastyplot", "calmmind", "dragondance", "quiverdance",
     "bulkup", "coil", "shellsmash", "tailglow", "agility", "rockpolish",
@@ -62,8 +24,6 @@ _SCREEN_SCS = {
     SideCondition.LIGHT_SCREEN,
     SideCondition.AURORA_VEIL,
 }
-_SUN_WEATHERS = {Weather.SUNNYDAY, Weather.DESOLATELAND}
-_RAIN_WEATHERS = {Weather.RAINDANCE, Weather.PRIMORDIALSEA}
 _FIXED_LEVEL_MOVES = {"nightshade", "seismictoss"}
 _POWDER_MOVES = frozenset({"spore", "sleeppowder", "stunspore", "poisonpowder"})
 _STATUS_MOVE_FALLBACK: Dict[str, Status] = {

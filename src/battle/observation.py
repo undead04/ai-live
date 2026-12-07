@@ -12,8 +12,6 @@ from src.pokedex_knowledge import (
     best_move_summary,
     compare_speed,
     defensive_risk,
-    describe_ability,
-    describe_item,
     effective_move_multiplier,
     estimate_speed_range,
     fmt_move_effects,
@@ -70,8 +68,7 @@ class BattleObservationMixin:
             extras: List[str] = []
             me_item = known_item(me)
             if me_item:
-                it_note = describe_item(me_item)
-                extras.append(f"Item: {me_item} ({it_note})" if it_note else f"Item: {me_item}")
+                extras.append(f"Item: {me_item}")
             if me_item in _CHOICE_ITEMS_SET:
                 me_last_mv = getattr(me, "last_move", None)
                 if me_last_mv is not None:
@@ -79,8 +76,7 @@ class BattleObservationMixin:
                     if last_id:
                         extras.append(f"Khóa Choice: {last_id}")
             if me.ability:
-                ab_note = describe_ability(me.ability)
-                extras.append(f"Ability: {me.ability} ({ab_note})" if ab_note else f"Ability: {me.ability}")
+                extras.append(f"Ability: {me.ability}")
             me_eff = _fmt_active_effects(me)
             if me_eff:
                 extras.append(f"Hiệu ứng: {me_eff}")
@@ -100,22 +96,13 @@ class BattleObservationMixin:
             oboosts = [f"{k}{v:+d}" for k, v in (opp.boosts or {}).items() if v]
             oboost_str = f" | Boost: {' '.join(oboosts)}" if oboosts else ""
             if opp.ability:
-                oab_note = describe_ability(opp.ability)
-                oab_str = f" | Ability: {opp.ability} ({oab_note})" if oab_note else f" | Ability: {opp.ability}"
+                oab_str = f" | Ability: {opp.ability}"
             elif getattr(opp, "possible_abilities", None):
-                poss_parts: List[str] = []
-                for pa in opp.possible_abilities:
-                    pnote = describe_ability(pa)
-                    poss_parts.append(f"{pa} ({pnote})" if pnote else pa)
-                oab_str = " | Ability khả dĩ: " + ", ".join(poss_parts)
+                oab_str = " | Ability khả dĩ: " + ", ".join(str(pa) for pa in opp.possible_abilities)
             else:
                 oab_str = ""
             opp_item = known_item(opp)
-            if opp_item:
-                oit_note = describe_item(opp_item)
-                oitem_str = f" | Item: {opp_item} ({oit_note})" if oit_note else f" | Item: {opp_item}"
-            else:
-                oitem_str = ""
+            oitem_str = f" | Item: {opp_item}" if opp_item else ""
             opp_eff = _fmt_active_effects(opp)
             oeff_str = f" | Hiệu ứng: {opp_eff}" if opp_eff else ""
             opp_moves_dict = getattr(opp, "moves", None) or {}

@@ -9,42 +9,20 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from poke_env.battle.move import Move
 from poke_env.battle.pokemon import Pokemon
 
-import src.pokedex_knowledge as pk
 from src.pokedex_knowledge import (
     compare_speed,
     defensive_risk,
-    describe_ability,
-    describe_item,
     effective_move_multiplier,
     known_item,
 )
 
 
-def test_ability_vi_and_showdown_fallback() -> None:
-    assert "miễn nhiễm đòn GROUND" in describe_ability("levitate")
-    swift = describe_ability("swiftswim")
-    assert swift != ""
-    assert "Speed" in swift or "Rain" in swift
-    assert describe_ability("") == ""
-    assert describe_ability(None) == ""
-    print("[OK] test_ability_vi_and_showdown_fallback")
-
-
-def test_item_vi_and_showdown_fallback() -> None:
-    scarf = describe_item("choicescarf")
-    assert "Speed" in scarf and "1.5" in scarf
-
-    metronome = describe_item("metronome")
-    assert metronome != ""
-    assert describe_item("unknown_item") == ""
-    assert describe_item("") == ""
-    assert describe_item(None) == ""
-
+def test_known_item_extraction() -> None:
     garchomp = Pokemon(gen=9, species="garchomp")
     assert known_item(garchomp) == ""
     garchomp.item = "choicescarf"
     assert known_item(garchomp) == "choicescarf"
-    print("[OK] test_item_vi_and_showdown_fallback")
+    print("[OK] test_known_item_extraction")
 
 
 def test_compare_speed_with_items() -> None:
@@ -100,25 +78,8 @@ def test_air_balloon_iron_ball_and_mold_breaker() -> None:
     print("[OK] test_air_balloon_iron_ball_and_mold_breaker")
 
 
-def test_missing_json_graceful_fallback() -> None:
-    orig_dir = pk._DATA_DIR
-    try:
-        pk._DATA_DIR = Path("__nonexistent_showdown_data_dir__")
-        pk._load_text_db.cache_clear()
-        assert "miễn nhiễm đòn GROUND" in describe_ability("levitate")
-        assert describe_ability("swiftswim") == ""
-        assert "Speed" in describe_item("choicescarf")
-        assert describe_item("metronome") == ""
-    finally:
-        pk._DATA_DIR = orig_dir
-        pk._load_text_db.cache_clear()
-    print("[OK] test_missing_json_graceful_fallback")
-
-
 if __name__ == "__main__":
-    test_ability_vi_and_showdown_fallback()
-    test_item_vi_and_showdown_fallback()
+    test_known_item_extraction()
     test_compare_speed_with_items()
     test_air_balloon_iron_ball_and_mold_breaker()
-    test_missing_json_graceful_fallback()
     print("ALL ABILITY & ITEM KNOWLEDGE TESTS PASSED!")

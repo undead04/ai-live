@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.agent import GameAgent, _switch_loop_warning, build_decision_output_schema
-from src.llm import BaseLLMClient, LLMResult, VLLMOpenAIClient
+from src.llm import BaseLLMClient, LLMResult, RemoteColabClient, VLLMOpenAIClient
 from src.prompt_renderer import render_prompt
 
 
@@ -257,6 +257,58 @@ def test_timeout_skips_retries_and_avoids_lethal_switch_fallback() -> None:
     print("[OK] test_timeout_skips_retries_and_avoids_lethal_switch_fallback")
 
 
+def test_remote_colab_forwards_output_schema_and_surfaces_timeout() -> None:
+    class _OkResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "text": '{"action_id":"m1"}',
+                "model": "Qwen/Qwen3.5-9B",
+                "used_thinking": False,
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+            }
+
+    class _TimeoutErrorResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "status": "error",
+                "text": "",
+                "error": "ReadTimeout('Read timed out.')",
+            }
+
+    class _Session:
+        def __init__(self, resp):
+            self.resp = resp
+            self.kwargs = None
+
+        def post(self, url, **kwargs):
+            self.kwargs = kwargs
+            return self.resp
+
+    schema = build_decision_output_schema(["m1"], require_updated_plan=False)
+    client = RemoteColabClient("https://example.trycloudflare.com")
+    ok_session = _Session(_OkResponse())
+    client._local.session = ok_session
+    res = client.chat([], output_schema=schema, max_tokens=450)
+    assert res.text == '{"action_id":"m1"}'
+    assert ok_session.kwargs["timeout"] == 25.0
+    assert ok_session.kwargs["json"]["output_schema"] == schema
+
+    err_session = _Session(_TimeoutErrorResponse())
+    client._local.session = err_session
+    try:
+        client.chat([], output_schema=schema, max_tokens=450)
+        assert False, "Expected TimeoutError when Colab server returns timeout error"
+    except TimeoutError:
+        pass
+    print("[OK] test_remote_colab_forwards_output_schema_and_surfaces_timeout")
+
+
 if __name__ == "__main__":
     test_dynamic_schema_orders_fields_and_requires_plan_only_when_replanning()
     test_invalid_plan_does_not_discard_legal_action_or_clear_replan_trigger()
@@ -266,3 +318,4 @@ if __name__ == "__main__":
     test_switch_loop_warning_is_added_to_prompt()
     test_vllm_uses_schema_sampling_controls_and_hard_timeout()
     test_timeout_skips_retries_and_avoids_lethal_switch_fallback()
+    test_remote_colab_forwards_output_schema_and_surfaces_timeout()

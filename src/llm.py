@@ -12,8 +12,6 @@ import time
 from typing import Any, Dict, List, Optional
 from PIL import Image
 
-from src.persona import DEFAULT_PERSONA
-
 
 @dataclass
 class LLMResult:
@@ -115,7 +113,7 @@ class VLLMOpenAIClient(BaseLLMClient):
         model_id: str = "Qwen/Qwen3.5-4B",
         smart_base_url: str = "",
         smart_model_id: str = "Qwen/Qwen3.5-4B",
-        timeout: float = 9.0,
+        timeout: Optional[float] = None,
         temperature: float = 0.2,
         repetition_penalty: float = 1.02,
     ) -> None:
@@ -125,7 +123,11 @@ class VLLMOpenAIClient(BaseLLMClient):
         self.model_id = model_id
         self.smart_base_url = smart_base_url.rstrip("/") if smart_base_url else ""
         self.smart_model_id = smart_model_id or model_id
-        self.timeout = timeout
+        self.timeout = (
+            float(timeout)
+            if timeout is not None
+            else float(os.getenv("VLLM_TIMEOUT_SEC", "9.0"))
+        )
         self.temperature = temperature
         self.repetition_penalty = repetition_penalty
         self.compute_dtype_name = "vllm"
@@ -372,7 +374,7 @@ class TransformersQwenClient(BaseLLMClient):
 class RemoteColabClient(BaseLLMClient):
     """Calls a remote Colab FastAPI /chat endpoint with HTTP Keep-Alive."""
 
-    def __init__(self, api_url: str, timeout: int = 60) -> None:
+    def __init__(self, api_url: str, timeout: float = 25.0) -> None:
         import requests
 
         self.api_url = api_url.rstrip("/")
@@ -401,16 +403,23 @@ class RemoteColabClient(BaseLLMClient):
         tier: str = "fast",
         output_schema: Optional[Dict[str, Any]] = None,
     ) -> LLMResult:
-        payload = {
+        payload: Dict[str, Any] = {
             "messages": messages,
             "json_mode": json_mode,
             "enable_thinking": enable_thinking,
             "max_tokens": max_tokens,
             "tier": tier,
         }
+        if output_schema is not None:
+            payload["output_schema"] = output_schema
         resp = self._get_session().post(f"{self.api_url}/chat", json=payload, timeout=self.timeout)
         resp.raise_for_status()
         data = resp.json()
+        err = str(data.get("error") or "").strip()
+        if data.get("status") == "error" or (err and not data.get("text")):
+            if "timeout" in err.lower():
+                raise TimeoutError(err)
+            raise RuntimeError(err or "Remote Colab server error")
         return LLMResult(
             text=str(data.get("text") or ""),
             model=str(data.get("model") or self.model_id),
@@ -421,13 +430,6 @@ class RemoteColabClient(BaseLLMClient):
 
 class MockLLMClient(BaseLLMClient):
     """Lightweight mock LLM client for offline pipeline & stream testing without GPU."""
-
-    _SAMPLE_THOUGHTS = list(DEFAULT_PERSONA.mock_thoughts)
-    _SAMPLE_LESSONS = [
-        "Ưu tiên chiêu có lợi thế khắc hệ khi đối thủ còn ít máu.",
-        "Dùng Protect đúng nhịp giúp đọc chiêu và giữ lợi thế sân.",
-        "Đổi Pokémon kịp thời khi bất lợi hệ giúp bảo toàn chủ lực.",
-    ]
 
     def __init__(self) -> None:
         self.model_id = "mock-llm"
@@ -475,30 +477,13 @@ class MockLLMClient(BaseLLMClient):
     ) -> LLMResult:
         self._calls += 1
         legal = self._extract_legal_actions(messages)
-        if not legal:
-            all_text = "\n".join(
-                _extract_text_from_content(m.get("content", "")) for m in messages
-            ).lower()
-            if '"mood"' in all_text or "7 mood" in all_text or "bình luận" in all_text:
-                payload = {
-                    "thought": random.choice(self._SAMPLE_THOUGHTS),
-                    "mood": random.choice(["idle", "thinking", "hype", "panic", "smug", "salty"]),
-                }
-                return LLMResult(
-                    text=json.dumps(payload, ensure_ascii=False),
-                    model=self.model_id,
-                    used_thinking=False,
-                    usage={"prompt_tokens": 0, "completion_tokens": 0},
-                )
         chosen = random.choice(legal) if legal else "move:Attack"
-        lesson = random.choice(self._SAMPLE_LESSONS) if (self._calls % 3 == 0) else ""
         reason = f"Chọn {chosen} vì phù hợp nhịp đấu và tối ưu trao đổi máu hiện tại."
         payload = {
             "action_id": chosen,
-            "reason": reason,
-            "thought": random.choice(self._SAMPLE_THOUGHTS),
+            "threat_analysis": f"Đánh giá thế trận trước khi chọn {chosen}.",
+            "candidate_comparison": reason,
             "subgoal": f"Thực hiện {chosen} để áp đảo đối thủ.",
-            "lesson": lesson,
         }
         return LLMResult(
             text=json.dumps(payload, ensure_ascii=False),

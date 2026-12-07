@@ -11,8 +11,6 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 from PIL import Image
 
-from src.persona import DEFAULT_PERSONA
-
 _UI_DIR = Path(__file__).resolve().parent / "preview_ui"
 _VTUBER_DIR = Path(__file__).resolve().parent.parent / "assets" / "vtuber"
 
@@ -329,14 +327,14 @@ class LivePreviewServer:
         self._state: Dict[str, Any] = {
             "status": "PLAYING",
             "mood": "idle",
-            "character_name": DEFAULT_PERSONA.display_tag,
+            "character_name": "ARIA",
             "brain_label": "LLM",
             "step_count": 0,
             "kb_count": 0,
             "wins": 0,
             "losses": 0,
             "subgoal": "",
-            "thought": DEFAULT_PERSONA.greeting,
+            "thought": "",
             "last_action": "",
             "recent_actions": [],
             "thinking_cues": [],

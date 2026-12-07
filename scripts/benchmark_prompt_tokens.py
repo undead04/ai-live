@@ -15,8 +15,7 @@ if ROOT_DIR not in sys.path:
 
 from src.agent import build_decision_output_schema  # noqa: E402
 from src.llm import BaseLLMClient, VLLMOpenAIClient  # noqa: E402
-from src.prompt_renderer import PROMPT_TOKEN_BUDGET, RenderedPrompt, render_prompt  # noqa: E402
-from src.persona import BATTLE_SYSTEM_PROMPT  # noqa: E402
+from src.prompt_renderer import BATTLE_SYSTEM_PROMPT, PROMPT_TOKEN_BUDGET, RenderedPrompt, render_prompt  # noqa: E402
 
 
 _BASE_OBSERVATION = "\n".join(

@@ -24,14 +24,14 @@ from src.pokedex_knowledge import (
     fmt_move_effects,
 )
 from src.battle.orders import _build_label_map
-from src.tactical_engine import (
-    ActionCandidate,
-    analyze_battle_tactics,
+from src.tactics.analysis import analyze_battle_tactics
+from src.tactics.damage import (
     check_field_noop,
     estimate_damage_pct,
     resolve_mega_profile,
     resolve_z_move_power,
 )
+from src.tactics.models import ActionCandidate
 from src.trace import AgentTraceLogger
 
 
@@ -364,7 +364,6 @@ def test_recharge_safe_handling_and_tera_speed_hazards() -> None:
     tank = Pokemon(gen=9, species="bronzong")
     tank.set_hp("100/100")
     tank.ability = "levitate"
-    tank.item = "heavydutyboots"
     tank._moves["flashcannon"] = Move("flashcannon", gen=9)
 
     volcarona_sr_weak = Pokemon(gen=9, species="volcarona")
@@ -801,6 +800,303 @@ def test_over_setup_and_hopeless_recover_loop_blocked() -> None:
     print("[OK] test_over_setup_and_hopeless_recover_loop_blocked")
 
 
+def test_switch_survival_warnings_and_whatif_simulator() -> None:
+    from src.tactics.whatif import simulate_whatif
+
+    # 1. Slow fragile switch-in that survives hit 1 + Stealth Rock but dies to hit 2 before moving
+    lead = Pokemon(gen=9, species="pikachu")
+    lead.set_hp("100/100")
+    tbolt = Move("thunderbolt", gen=9)
+    lead._moves.moves["thunderbolt"] = tbolt
+
+    # Slowpoke at 55% HP switching into Choice Band / strong Thunderbolt (takes ~40-50% per hit, slower)
+    slow_sw = Pokemon(gen=9, species="snorlax")
+    slow_sw.set_hp("55/100")
+    slow_sw._moves.moves["bodyslam"] = Move("bodyslam", gen=9)
+
+    opp_zapdos = Pokemon(gen=9, species="zapdos")
+    opp_zapdos.set_hp("100/100")
+    opp_zapdos._moves.moves["thunderbolt"] = Move("thunderbolt", gen=9)
+    opp_zapdos._moves.moves["hurricane"] = Move("hurricane", gen=9)
+
+    opp_bench_chomp = Pokemon(gen=9, species="garchomp")
+    opp_bench_chomp.set_hp("100/100")
+    opp_bench_chomp._moves.moves["earthquake"] = Move("earthquake", gen=9)
+    opp_bench_chomp._moves.moves["stompingtantrum"] = Move("stompingtantrum", gen=9)
+
+    b_sw = SimpleNamespace(
+        turn=4,
+        active_pokemon=lead,
+        opponent_active_pokemon=opp_zapdos,
+        team={"p1a": lead, "p1b": slow_sw},
+        opponent_team={"p2a": opp_zapdos, "p2b": opp_bench_chomp},
+        side_conditions={SideCondition.STEALTH_ROCK: 1},
+        opponent_side_conditions={},
+        weather={},
+        fields={},
+    )
+    rep_sw = analyze_battle_tactics(
+        b_sw,
+        _build_label_map([SingleBattleOrder(tbolt), SingleBattleOrder(slow_sw)]),
+    )
+    sw_sum = next(s.summary for s in rep_sw.scored_actions if s.label == "switch:snorlax")
+    assert "CHẾT TRƯỚC KHI ĐÁNH!" in sw_sum or "NGẤT KHI ĐỔI VÀO!" in sw_sum
+
+    # 2. What-if simulator: check opponent bench Garchomp with +1 Atk vs our Pikachu Tera Flying (immune to EQ)
+    sim_eq = simulate_whatif(
+        b_sw,
+        own_species="pikachu",
+        opp_species="garchomp",
+        opp_boosts={"atk": 1},
+    )
+    assert sim_eq.incoming_max_pct > 100.0
+    assert sim_eq.survives_switch is False
+
+    sim_tera = simulate_whatif(
+        b_sw,
+        own_species="pikachu",
+        opp_species="garchomp",
+        own_tera_type="FLYING",
+        opp_boosts={"atk": 1},
+    )
+    assert sim_tera.incoming_max_pct == 0.0
+    assert sim_tera.survives_before_acting is True
+    # Live battle state must remain unmutated
+    assert not getattr(lead, "_terastallized", False)
+    assert (opp_bench_chomp.boosts or {}).get("atk", 0) == 0
+    print("[OK] test_switch_survival_warnings_and_whatif_simulator")
+
+
+def test_weather_sandstorm_snow_and_terrain_modifiers() -> None:
+    from poke_env.battle.field import Field
+    from poke_env.battle.weather import Weather
+
+    # 1. Sandstorm boosts Rock SpD by 1.5x (reduces special damage)
+    gengar = Pokemon(gen=9, species="gengar")
+    tyranitar = Pokemon(gen=9, species="tyranitar")
+    shadowball = Move("shadowball", gen=9)
+    clear_b = SimpleNamespace(weather={}, fields={})
+    sand_b = SimpleNamespace(weather={Weather.SANDSTORM: 1}, fields={})
+    dmg_clear = estimate_damage_pct(shadowball, gengar, tyranitar, battle=clear_b).max_pct
+    dmg_sand = estimate_damage_pct(shadowball, gengar, tyranitar, battle=sand_b).max_pct
+    assert abs((dmg_sand / dmg_clear) - (1.0 / 1.5)) < 0.08
+
+    # 2. Snowscape boosts Ice Def by 1.5x (reduces physical damage)
+    avalugg = Pokemon(gen=9, species="avalugg")
+    garchomp = Pokemon(gen=9, species="garchomp")
+    eq = Move("earthquake", gen=9)
+    snow_b = SimpleNamespace(weather={Weather.SNOWSCAPE: 1}, fields={})
+    dmg_eq_clear = estimate_damage_pct(eq, garchomp, avalugg, battle=clear_b).max_pct
+    dmg_eq_snow = estimate_damage_pct(eq, garchomp, avalugg, battle=snow_b).max_pct
+    assert abs((dmg_eq_snow / dmg_eq_clear) - (1.0 / 1.5)) < 0.08
+
+    # 3. Electric Terrain boosts grounded Electric 1.3x, not Flying
+    raichu = Pokemon(gen=9, species="raichu")
+    zapdos = Pokemon(gen=9, species="zapdos")
+    tbolt = Move("thunderbolt", gen=9)
+    elec_b = SimpleNamespace(weather={}, fields={Field.ELECTRIC_TERRAIN: 1})
+    assert abs(
+        (estimate_damage_pct(tbolt, raichu, avalugg, battle=elec_b).max_pct
+         / estimate_damage_pct(tbolt, raichu, avalugg, battle=clear_b).max_pct) - 1.3
+    ) < 0.05
+    assert abs(
+        (estimate_damage_pct(tbolt, zapdos, avalugg, battle=elec_b).max_pct
+         / estimate_damage_pct(tbolt, zapdos, avalugg, battle=clear_b).max_pct) - 1.0
+    ) < 0.02
+
+    # 4. Grassy Terrain halves Earthquake on grounded defender & boosts Grass 1.3x
+    grassy_b = SimpleNamespace(weather={}, fields={Field.GRASSY_TERRAIN: 1})
+    assert abs(
+        (estimate_damage_pct(eq, garchomp, tyranitar, battle=grassy_b).max_pct
+         / estimate_damage_pct(eq, garchomp, tyranitar, battle=clear_b).max_pct) - 0.5
+    ) < 0.05
+
+    # 5. Misty Terrain halves Dragon on grounded defender
+    misty_b = SimpleNamespace(weather={}, fields={Field.MISTY_TERRAIN: 1})
+    dclaw = Move("dragonclaw", gen=9)
+    assert abs(
+        (estimate_damage_pct(dclaw, garchomp, tyranitar, battle=misty_b).max_pct
+         / estimate_damage_pct(dclaw, garchomp, tyranitar, battle=clear_b).max_pct) - 0.5
+    ) < 0.05
+
+    # 6. Psychic Terrain blocks priority moves on grounded defender & boosts Psychic 1.3x
+    psy_b = SimpleNamespace(weather={}, fields={Field.PSYCHIC_TERRAIN: 1})
+    bpunch = Move("bulletpunch", gen=9)
+    scizor = Pokemon(gen=9, species="scizor")
+    est_prio = estimate_damage_pct(bpunch, scizor, tyranitar, battle=psy_b)
+    assert est_prio.is_immune and est_prio.max_pct == 0.0
+    print("[OK] test_weather_sandstorm_snow_and_terrain_modifiers")
+
+
+def test_screens_sash_dynamic_bp_chip_and_gen9_abilities() -> None:
+    from poke_env.battle.side_condition import SideCondition
+    from poke_env.battle.status import Status
+    from src.tactics.damage import estimate_end_of_turn_chip_pct
+
+    clear_b = SimpleNamespace(weather={}, fields={}, side_conditions={}, opponent_side_conditions={})
+    reflect_b = SimpleNamespace(
+        weather={},
+        fields={},
+        side_conditions={},
+        opponent_side_conditions={SideCondition.REFLECT: 1},
+    )
+
+    # 1. Reflect halves physical damage (unless Brick Break / Infiltrator)
+    garchomp = Pokemon(gen=9, species="garchomp")
+    tyranitar = Pokemon(gen=9, species="tyranitar")
+    eq = Move("earthquake", gen=9)
+    bbreak = Move("brickbreak", gen=9)
+    dmg_no_scr = estimate_damage_pct(eq, garchomp, tyranitar, battle=clear_b).max_pct
+    dmg_reflect = estimate_damage_pct(eq, garchomp, tyranitar, battle=reflect_b).max_pct
+    assert abs((dmg_reflect / dmg_no_scr) - 0.5) < 0.03
+    dmg_bbreak_clear = estimate_damage_pct(bbreak, garchomp, tyranitar, battle=clear_b).max_pct
+    dmg_bbreak_refl = estimate_damage_pct(bbreak, garchomp, tyranitar, battle=reflect_b).max_pct
+    assert abs((dmg_bbreak_refl / dmg_bbreak_clear) - 1.0) < 0.02
+
+    # 2. Focus Sash / Sturdy / Disguise block OHKO at 100% HP
+    skarmory = Pokemon(gen=9, species="skarmory")
+    skarmory.set_hp("100/100")
+    skarmory.ability = "sturdy"
+    charizard = Pokemon(gen=9, species="charizard")
+    fblast = Move("fireblast", gen=9)
+    est_sturdy = estimate_damage_pct(fblast, charizard, skarmory, battle=clear_b)
+    assert est_sturdy.max_pct <= 99.0 and "Sash/Sturdy" in est_sturdy.ko_tag
+
+    mimikyu = Pokemon(gen=9, species="mimikyu")
+    mimikyu.set_hp("100/100")
+    mimikyu.ability = "disguise"
+    est_disg = estimate_damage_pct(eq, garchomp, mimikyu, battle=clear_b)
+    assert est_disg.max_pct == 12.5 and "DISGUISE" in est_disg.ko_tag
+
+    # 3. Dynamic BP: Knock Off (1.5x if item), Hex (2x if statused), Facade (2x if burned), Low Kick (weight)
+    weavile = Pokemon(gen=9, species="weavile")
+    koff = Move("knockoff", gen=9)
+    tyranitar.item = None
+    dmg_koff_no_item = estimate_damage_pct(koff, weavile, tyranitar, battle=clear_b).max_pct
+    tyranitar.item = "leftovers"
+    dmg_koff_item = estimate_damage_pct(koff, weavile, tyranitar, battle=clear_b).max_pct
+    assert abs((dmg_koff_item / dmg_koff_no_item) - 1.5) < 0.05
+
+    gengar = Pokemon(gen=9, species="gengar")
+    hex_mv = Move("hex", gen=9)
+    dmg_hex_clean = estimate_damage_pct(hex_mv, gengar, tyranitar, battle=clear_b).max_pct
+    tyranitar.status = Status.BRN
+    dmg_hex_brn = estimate_damage_pct(hex_mv, gengar, tyranitar, battle=clear_b).max_pct
+    assert abs((dmg_hex_brn / dmg_hex_clean) - 2.0) < 0.05
+
+    # 4. Gen 9 Abilities: Tinted Lens (2x on resist) & Filter (0.75x on SE)
+    lokix = Pokemon(gen=9, species="lokix")
+    lokix.ability = "tintedlens"
+    uturn = Move("uturn", gen=9)
+    scizor = Pokemon(gen=9, species="scizor")
+    scizor.ability = "technician"
+    dmg_tinted = estimate_damage_pct(uturn, lokix, scizor, battle=clear_b).max_pct
+    lokix.ability = "swarm"
+    dmg_normal = estimate_damage_pct(uturn, lokix, scizor, battle=clear_b).max_pct
+    assert abs((dmg_tinted / dmg_normal) - 2.0) < 0.05
+
+    # 5. End-of-turn chip damage (Burn + Sandstorm on non-Rock/Ground/Steel)
+    from poke_env.battle.weather import Weather
+    weavile.status = Status.BRN
+    sand_b = SimpleNamespace(weather={Weather.SANDSTORM: 1}, fields={})
+    assert abs(estimate_end_of_turn_chip_pct(weavile, sand_b) - 12.5) < 0.1
+
+    # 6. Option 1 auto what-if warnings in analyze_battle_tactics() (setup +1 & opponent bench win-con threat)
+    gyarados = Pokemon(gen=9, species="gyarados")
+    gyarados.set_hp("100/100")
+    gyarados._moves.moves["dragondance"] = Move("dragondance", gen=9)
+    gyarados._moves.moves["waterfall"] = Move("waterfall", gen=9)
+
+    charizard_wc = Pokemon(gen=9, species="charizard")
+    charizard_wc.set_hp("100/100")
+    charizard_wc._moves.moves["flamethrower"] = Move("flamethrower", gen=9)
+
+    garchomp_sw = Pokemon(gen=9, species="garchomp")
+    garchomp_sw.set_hp("52/100")
+    garchomp_sw._moves.moves["stoneedge"] = Move("stoneedge", gen=9)
+
+    opp_bench_raichu = Pokemon(gen=9, species="raichu")
+    opp_bench_raichu.set_hp("100/100")
+    opp_bench_raichu._moves.moves["thunderbolt"] = Move("thunderbolt", gen=9)
+    opp_bench_raichu._moves.moves["voltswitch"] = Move("voltswitch", gen=9)
+
+    b_auto = SimpleNamespace(
+        turn=5,
+        active_pokemon=charizard_wc,
+        opponent_active_pokemon=gyarados,
+        team={"p1a": charizard_wc, "p1b": garchomp_sw},
+        opponent_team={"p2a": gyarados, "p2b": opp_bench_raichu},
+        side_conditions={},
+        opponent_side_conditions={},
+        weather={},
+        fields={},
+    )
+    rep_auto = analyze_battle_tactics(
+        b_auto,
+        _build_label_map([SingleBattleOrder(Move("flamethrower", gen=9)), SingleBattleOrder(garchomp_sw)]),
+        win_con=("charizard",),
+    )
+    assert "Cảnh báo Setup (+1):" in rep_auto.summary_text
+    assert "Cảnh báo Bench địch:" in rep_auto.summary_text
+    print("[OK] test_screens_sash_dynamic_bp_chip_and_gen9_abilities")
+
+
+def test_smogon_calc_bridge_active_and_accurate() -> None:
+    from poke_env.battle.side_condition import SideCondition
+    from poke_env.battle.weather import Weather
+    from src.tactics.smogon_calc import calculate_smogon_damage
+
+    garchomp = Pokemon(gen=9, species="garchomp")
+    tyranitar = Pokemon(gen=9, species="tyranitar")
+    tyranitar.item = "leftovers"
+    eq = Move("earthquake", gen=9)
+    sand_refl_b = SimpleNamespace(
+        weather={Weather.SANDSTORM: 1},
+        fields={},
+        side_conditions={},
+        opponent_side_conditions={SideCondition.REFLECT: 1},
+    )
+    res = calculate_smogon_damage(eq, garchomp, tyranitar, battle=sand_refl_b)
+    assert res is not None, "@smogon/calc Node worker did not return a valid result"
+    min_pct, max_pct = res
+    assert 30.0 < min_pct < max_pct < 50.0
+
+    # Weather/Ability final speed via @smogon/calc (Chlorophyll Venusaur in Sun outspeeds Jolteon)
+    from src.pokedex_knowledge import compare_speed, estimate_speed_range
+    from src.tactics.damage import _effective_speed
+
+    venusaur = Pokemon(gen=9, species="venusaur")  # Base Spe 80
+    venusaur.ability = "chlorophyll"
+    jolteon = Pokemon(gen=9, species="jolteon")    # Base Spe 130
+    sun_b = SimpleNamespace(
+        weather={Weather.SUNNYDAY: 1},
+        fields={},
+        side_conditions={},
+        opponent_side_conditions={},
+    )
+    v_spe = _effective_speed(venusaur, is_own=True, battle=sun_b, own_side=True)
+    j_spe = _effective_speed(jolteon, is_own=False, battle=sun_b, own_side=False)
+    assert v_spe > j_spe, f"Expected Chlorophyll Venusaur in Sun ({v_spe}) > Jolteon ({j_spe})"
+    assert "Ta có lợi thế" in compare_speed(venusaur, jolteon, battle=sun_b)
+    v_low, v_high, _ = estimate_speed_range(venusaur, is_own=False, battle=sun_b, own_side=False)
+    v_low_clr, v_high_clr, _ = estimate_speed_range(
+        venusaur, is_own=False, battle=SimpleNamespace(weather={}, fields={}, side_conditions={}, opponent_side_conditions={}), own_side=False
+    )
+    assert v_low > v_low_clr * 1.8 and v_high > 500 and v_high > v_high_clr * 1.8
+
+    # kochance() + hits + raw_stats from @smogon/calc
+    from src.tactics.smogon_calc import calculate_smogon_damage_detail
+    from src.tactics.damage import _estimate_stat
+
+    det = calculate_smogon_damage_detail(eq, garchomp, tyranitar, battle=sand_refl_b)
+    assert det is not None and det["hits"] == 1.0 and det["ko_n"] == 3
+    assert 0.4 < float(det["ko_chance"]) < 0.7 and "Leftovers" in det["ko_text"]
+    est_seed = estimate_damage_pct(eq, garchomp, tyranitar, battle=sand_refl_b)
+    assert est_seed.ko_tag == "3HKO"
+    assert _estimate_stat(tyranitar, "hp", is_own=False) > 280.0
+    print("[OK] test_smogon_calc_bridge_active_and_accurate")
+
+
 if __name__ == "__main__":
     test_status_and_flag_ability_immunities()
     test_build_label_map_with_mega_zmove_tera()
@@ -813,4 +1109,8 @@ if __name__ == "__main__":
     test_minimax_2ply_traps_and_races()
     test_anti_stall_loop_breaker_and_sack_wincon_protection()
     test_over_setup_and_hopeless_recover_loop_blocked()
+    test_switch_survival_warnings_and_whatif_simulator()
+    test_weather_sandstorm_snow_and_terrain_modifiers()
+    test_screens_sash_dynamic_bp_chip_and_gen9_abilities()
+    test_smogon_calc_bridge_active_and_accurate()
     print("ALL TACTICAL ENGINE TESTS PASSED!")

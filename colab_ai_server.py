@@ -3,7 +3,7 @@
 import os
 import threading
 import time
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 from fastapi import FastAPI
 from pydantic import BaseModel
 import uvicorn
@@ -22,6 +22,7 @@ class ChatRequest(BaseModel):
     enable_thinking: bool = False
     max_tokens: int = 256
     tier: str = "fast"
+    output_schema: Optional[Dict[str, Any]] = None
 
 
 def _load_model_bg() -> None:
@@ -43,6 +44,7 @@ def _load_model_bg() -> None:
                 model_id=model_id,
                 smart_base_url=vllm_smart_url,
                 smart_model_id=smart_model_id,
+                timeout=float(os.getenv("VLLM_TIMEOUT_SEC", "18.0")),
             )
             print(f"[ColabServer] vLLM router ready! backend={_client.attn_impl}", flush=True)
         else:
@@ -102,6 +104,7 @@ def chat(req: ChatRequest) -> dict:
             enable_thinking=req.enable_thinking,
             max_tokens=req.max_tokens,
             tier=req.tier,
+            output_schema=req.output_schema,
         )
         ms = int((time.perf_counter() - t0) * 1000)
         print(

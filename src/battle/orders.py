@@ -3,7 +3,7 @@
 from typing import Any, Dict, List
 from poke_env.battle.move import Move
 from poke_env.battle.pokemon import Pokemon
-from poke_env.player.battle_order import BattleOrder, SingleBattleOrder
+from poke_env.player.battle_order import SingleBattleOrder
 
 def _build_label_map(valid_orders: List[Any]) -> Dict[str, SingleBattleOrder]:
     """Build legal action label map with Move orders before Switch orders (incl. Mega/Z-Move/Tera)."""

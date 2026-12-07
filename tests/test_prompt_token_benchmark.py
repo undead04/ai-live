@@ -6,6 +6,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.llm import BaseLLMClient, LLMResult
+from src.prompt_renderer import PROMPT_TOKEN_BUDGET
 from scripts.benchmark_prompt_tokens import run_benchmark
 
 
@@ -28,19 +29,24 @@ class _UsageLLM(BaseLLMClient):
 
 
 def test_benchmark_reports_actual_usage_and_budget_result() -> None:
-    client = _UsageLLM([1200, 1420])
-    report = run_benchmark(client, repetitions=1, target_tokens=1400)
+    over_budget = PROMPT_TOKEN_BUDGET + 20
+    client = _UsageLLM([1800, over_budget])
+    report = run_benchmark(
+        client,
+        repetitions=1,
+        target_tokens=PROMPT_TOKEN_BUDGET,
+    )
 
     assert len(client.calls) == 2
     assert report["sample_count"] == 2
-    assert report["mean_actual_prompt_tokens"] == 1310
-    assert report["p95_actual_prompt_tokens"] == 1420
-    assert report["max_actual_prompt_tokens"] == 1420
+    assert report["mean_actual_prompt_tokens"] == (1800 + over_budget) // 2
+    assert report["p95_actual_prompt_tokens"] == over_budget
+    assert report["max_actual_prompt_tokens"] == over_budget
     assert report["within_budget"] is False
     assert report["measurements"][0]["case"] == "typical"
     assert report["measurements"][1]["case"] == "context_pressure"
-    assert report["measurements"][0]["actual_prompt_tokens"] == 1200
-    assert report["measurements"][0]["estimated_prompt_tokens"] <= 1400
+    assert report["measurements"][0]["actual_prompt_tokens"] == 1800
+    assert report["measurements"][0]["estimated_prompt_tokens"] <= PROMPT_TOKEN_BUDGET
     assert client.calls[1][1]["required"][-1] == "updated_plan"
     print("[OK] test_benchmark_reports_actual_usage_and_budget_result")
 

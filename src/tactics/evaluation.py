@@ -1,70 +1,35 @@
 """Hazard, switch, and minimax evaluation helpers."""
 
-from dataclasses import dataclass, field
-import math
 from typing import Any, Dict, List, Optional, Tuple
 from poke_env.battle.abstract_battle import AbstractBattle
-from poke_env.battle.effect import Effect
-from poke_env.battle.field import Field
 from poke_env.battle.move import Move
 from poke_env.battle.move_category import MoveCategory
 from poke_env.battle.pokemon import Pokemon
 from poke_env.battle.pokemon_type import PokemonType
 from poke_env.battle.side_condition import SideCondition
-from poke_env.battle.status import Status
-from poke_env.battle.weather import Weather
 from poke_env.data import GenData
 from src.battle_scouting import randbats_info
 from src.pokedex_knowledge import (
-    ABILITY_TYPE_IMMUNITIES,
-    ABILITY_TYPE_RESISTANCES,
-    ITEM_SPEED_MULT,
-    ITEM_TYPE_IMMUNITIES,
-    MOLD_BREAKER_ABILITIES,
     _norm_id,
-    defensive_risk,
-    effective_move_multiplier,
     known_item,
-    safe_move_flags,
     safe_move_priority,
 )
 
 from src.tactics.constants import (
-    _TYPE_BOOST_ITEMS,
     _SETUP_MOVES,
     _HEAL_MOVES,
-    _HAZARD_BY_SC,
-    _SCREEN_SCS,
-    _SUN_WEATHERS,
-    _RAIN_WEATHERS,
-    _FIXED_LEVEL_MOVES,
-    _POWDER_MOVES,
-    _STATUS_MOVE_FALLBACK,
-    _CHOICE_ITEMS,
-    _OFFENSE_ITEMS,
-    _REMOVAL_MOVES,
-    _HAZARD_MOVES,
     _ANTI_SETUP_STATUS,
     _ANTI_SETUP_DAMAGE,
     _PIVOT_MOVES,
-    _PROTECT_MOVES,
-    _STALL_PASSIVE_MOVES,
 )
-from src.tactics.models import DamageEstimate, ActionCandidate, ScoredAction, TacticalReport
+from src.tactics.models import ScoredAction
 from src.tactics.damage import (
-    resolve_z_move_power,
-    resolve_mega_profile,
     _stage_mult,
-    _estimate_stat,
-    _has_trick_room,
     _effective_speed,
     _is_faster,
     _hp_pct,
-    _expected_hits,
-    _ko_label,
     estimate_damage_pct,
     estimate_opponent_threat,
-    check_field_noop,
 )
 
 def _estimate_switch_hazard_pct(

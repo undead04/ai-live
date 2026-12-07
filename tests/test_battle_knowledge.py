@@ -13,11 +13,9 @@ from src.pokedex_knowledge import (
     best_move_summary,
     compare_speed,
     defensive_risk,
-    describe_ability,
     effective_move_multiplier,
     fmt_move_effects,
     fmt_stats_brief,
-    summarize_pokemon_profile,
 )
 from src.battle.orders import _build_label_map
 
@@ -115,24 +113,10 @@ def test_bench_best_move_and_order_priority() -> None:
     print("[OK] test_bench_best_move_and_order_priority")
 
 
-def test_summarize_pokemon_profile() -> None:
-    assert "miễn nhiễm đòn GROUND" in describe_ability("levitate")
-    garchomp_prof = summarize_pokemon_profile("garchomp", gen=9)
-    assert "DRAGON/GROUND" in garchomp_prof
-    assert "ICE x4" in garchomp_prof
-    assert "Rough Skin" in garchomp_prof
-
-    rotom_prof = summarize_pokemon_profile("rotomwash", gen=9)
-    assert "Levitate" in rotom_prof
-    assert "ELECTRIC/WATER" in rotom_prof
-    print("[OK] test_summarize_pokemon_profile")
-
-
 if __name__ == "__main__":
     test_ability_immunities_and_moldbreaker()
     test_possible_abilities_warning()
     test_move_effects_formatting()
     test_stats_speed_and_defensive_risk()
     test_bench_best_move_and_order_priority()
-    test_summarize_pokemon_profile()
     print("ALL BATTLE KNOWLEDGE TESTS PASSED!")

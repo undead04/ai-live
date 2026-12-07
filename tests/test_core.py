@@ -10,13 +10,11 @@ import tempfile
 # Ensure repo root is importable when running `python tests/test_core.py`
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.agent import DEFAULT_SYSTEM_PROMPT, GameAgent, _match_legal_action
+from src.agent import GameAgent, _match_legal_action
 from src.config import StreamConfig
 from src.game import DummyBattleGame, Observation
-from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, LLMResult, MockLLMClient, parse_json_loose
 from src.main import _decide_turn
-from src.persona import ARIA_PERSONA
 from src.preview import LivePreviewServer, infer_vtuber_mood, resolve_mood_fallback
 from src.renderer import StreamRenderer
 from src.battle.server import (
@@ -29,7 +27,7 @@ from src.battle.protocol import (
     _is_unexpected_opponent_init,
 )
 from src.battle.formatting import _fmt_active_effects
-from src.tactical_engine import check_field_noop
+from src.tactics.damage import check_field_noop
 from src.trace import AgentTraceLogger
 
 
@@ -41,22 +39,6 @@ class _GarbageLLMClient(BaseLLMClient):
         tier="fast", output_schema=None
     ):
         return LLMResult(text="not json at all <<<>>>", model=self.model_id)
-
-
-def test_knowledge_base() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = os.path.join(tmpdir, "stats_test.db")
-        store = BattleStatsStore(db_path)
-        try:
-            assert store.count() == 0
-            store.record_battle("battle", won=True, summary="Thắng trận 1", step=10)
-            store.record_battle("battle", won=False, summary="Thua trận 2", step=20)
-            assert store.count() == 2
-            st = store.get_battle_stats("battle")
-            assert st["total"] == 2 and st["wins"] == 1 and st["losses"] == 1 and st["win_rate"] == 0.5
-        finally:
-            store.close()
-    print("[OK] test_knowledge_base")
 
 
 def test_parse_json_loose() -> None:
@@ -77,33 +59,26 @@ def test_parse_json_loose() -> None:
 
 
 def test_agent_and_dummy_battle_loop() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        kb = BattleStatsStore(os.path.join(tmpdir, "loop.db"))
-        try:
-            agent = GameAgent(llm=MockLLMClient(), stats_store=kb)
-            game = DummyBattleGame()
-            resets = 0
-            for _ in range(30):
-                obs = game.observe()
-                decision = agent.decide(obs.text, obs.legal_actions, image=obs.frame)
-                assert decision.action in obs.legal_actions
-                step_obs = game.step(decision.action)
-                if step_obs.done:
-                    res = game.result()
-                    assert res is not None
-                    won, summary = res
-                    agent.learn_from_result(summary, won)
-                    game.reset()
-                    resets += 1
-            assert agent.memory.step_count == 30
-            assert resets >= 1
-        finally:
-            kb.close()
+    agent = GameAgent(llm=MockLLMClient())
+    game = DummyBattleGame()
+    resets = 0
+    for _ in range(30):
+        obs = game.observe()
+        decision = agent.decide(obs.text, obs.legal_actions, image=obs.frame)
+        assert decision.action in obs.legal_actions
+        step_obs = game.step(decision.action)
+        if step_obs.done:
+            res = game.result()
+            assert res is not None
+            game.reset()
+            resets += 1
+    assert agent.memory.step_count == 30
+    assert resets >= 1
     print("[OK] test_agent_and_dummy_battle_loop")
 
 
 def test_agent_fallback_on_garbage() -> None:
-    agent = GameAgent(llm=_GarbageLLMClient(), stats_store=None)
+    agent = GameAgent(llm=_GarbageLLMClient())
     legal = ["move:Thunderbolt", "move:Protect"]
     decision = agent.decide("Pikachu HP 100 vs Dragonite HP 100", legal)
     assert decision.action == legal[0]
@@ -179,22 +154,6 @@ def test_renderer_output_size() -> None:
 
 
 def test_aria_persona_and_7_moods() -> None:
-    assert ARIA_PERSONA.name == "Aria"
-    assert ARIA_PERSONA.display_tag == "ARIA"
-    assert "tui" in ARIA_PERSONA.pronouns.lower()
-    assert "bổn ai" in ARIA_PERSONA.pronouns.lower()
-    assert "mấy ông" in ARIA_PERSONA.pronouns.lower()
-    assert "cả nhà" in ARIA_PERSONA.pronouns.lower()
-    assert "9000 iq" in DEFAULT_SYSTEM_PROMPT.lower()
-    assert "vd:" not in DEFAULT_SYSTEM_PROMPT.lower()
-    assert "chốt đơn x4 cực cháy" not in DEFAULT_SYSTEM_PROMPT.lower()
-    assert "trung thực" in DEFAULT_SYSTEM_PROMPT.lower()
-    assert "cấm lặp" in DEFAULT_SYSTEM_PROMPT.lower()
-    assert ARIA_PERSONA.greeting.strip()
-    assert len(ARIA_PERSONA.win_lines) >= 2
-    assert len(ARIA_PERSONA.loss_lines) >= 2
-    assert len(ARIA_PERSONA.mock_thoughts) >= 3
-
     # 7 mood inference branches (classic + natural Vietnamese phrasing)
     assert infer_vtuber_mood("THINKING", "TA: Pikachu HP 80%") == "thinking"
     assert infer_vtuber_mood("DEEP-THINK", "TA: Pikachu HP 80%") == "thinking"
@@ -214,7 +173,7 @@ def test_aria_persona_and_7_moods() -> None:
     assert infer_vtuber_mood("PLAYING", "ĐỊCH: Magnezone dùng Flash Cannon", "Giữ nhịp ổn áp.") == "idle"
 
     # Stream 1 _build_messages stays KV-cache clean (no Lưu ý thoại / sliding turns)
-    ag = GameAgent(llm=MockLLMClient(), stats_store=None)
+    ag = GameAgent(llm=MockLLMClient())
     msgs_t1 = ag._build_messages("TA: Pikachu HP 100%", ["move:Thunderbolt"], None)
     assert len(msgs_t1) == 2
     assert "Lưu ý thoại:" not in msgs_t1[-1]["content"]
@@ -289,9 +248,7 @@ def test_concurrent_trace_and_kb_safety() -> None:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         trace_path = os.path.join(tmpdir, "concurrent_trace.jsonl")
-        db_path = os.path.join(tmpdir, "concurrent_kb.db")
         tracer = AgentTraceLogger(trace_path, mode="w")
-        kb = BattleStatsStore(db_path)
         try:
             def _worker(wid: int) -> None:
                 ep = f"w{wid}-battle-1"
@@ -319,7 +276,6 @@ def test_concurrent_trace_and_kb_safety() -> None:
                         latency_ms=10.0,
                         battle_idx=wid,
                     )
-                kb.record_battle("battle", won=(wid % 2 == 0), summary=f"W{wid}", step=5)
                 tracer.log_battle_end(
                     episode_id=ep,
                     won=(wid % 2 == 0),
@@ -334,11 +290,8 @@ def test_concurrent_trace_and_kb_safety() -> None:
 
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(_worker, range(1, 5)))
-
-            assert kb.get_battle_stats("battle")["total"] == 4
         finally:
             tracer.close()
-            kb.close()
 
         lines = Path(trace_path).read_text(encoding="utf-8").splitlines()
         assert len(lines) == 4 * (1 + 5 + 1)
@@ -484,7 +437,7 @@ def test_agent_parser_reflection_kb_and_forced_switch() -> None:
     from types import SimpleNamespace
     from poke_env.battle.pokemon import Pokemon
     from poke_env.player.battle_order import SingleBattleOrder
-    from src.showdown_game import ShowdownGame
+    from src.battle.game import ShowdownGame
 
     # Parser missing prefix / case / spaces
     legal = ["move:airslash", "move:thunderbolt+tera", "switch:Corviknight"]
@@ -520,21 +473,12 @@ def test_agent_parser_reflection_kb_and_forced_switch() -> None:
 
 def test_split_prompts_kv_cache_and_commentary() -> None:
     import json
-    from src.persona import (
-        ARIA_PERSONA,
-        BATTLE_SYSTEM_PROMPT,
-        COMMENTARY_SYSTEM_PROMPT,
-        build_battle_system_prompt,
-        build_commentary_system_prompt,
-    )
-    from src.agent import DEFAULT_SYSTEM_PROMPT, VALID_COMMENTARY_MOODS
+    from src.prompt_renderer import BATTLE_SYSTEM_PROMPT, build_battle_system_prompt
     from src.llm import LLMResult
 
-    # 1. Split system prompts have clean separation of concerns + DEFAULT_SYSTEM_PROMPT intact
+    # 1. Pure tactical system prompt has clean separation of concerns (no VTuber/commentary)
     b_prompt = build_battle_system_prompt()
-    c_prompt = build_commentary_system_prompt(ARIA_PERSONA)
     assert b_prompt == BATTLE_SYSTEM_PROMPT
-    assert c_prompt == COMMENTARY_SYSTEM_PROMPT
     assert (
         "Tầng 1" in b_prompt
         and "# ACTIONS" in b_prompt
@@ -543,10 +487,6 @@ def test_split_prompts_kv_cache_and_commentary() -> None:
         and '"updated_plan"' in b_prompt
     )
     assert "cả nhà" not in b_prompt and "Aria" not in b_prompt and "VALID MOODS" not in b_prompt
-    assert "VALID MOODS" in c_prompt and '"subtitle_vi"' in c_prompt
-    assert "VÍ DỤ CÂU THOẠI MẪU" not in c_prompt and "FEW-SHOT" not in c_prompt
-    assert "LEGAL_ACTIONS" not in c_prompt and "SỔ TAY CHIẾN THUẬT" not in c_prompt
-    assert "cả nhà" in DEFAULT_SYSTEM_PROMPT and "LEGAL_ACTIONS" in DEFAULT_SYSTEM_PROMPT
 
     # 2. KV-cache message ordering, clean prompt (no RAG), and retry prefix preservation
     class _SplitSpyLLM:
@@ -561,39 +501,25 @@ def test_split_prompts_kv_cache_and_commentary() -> None:
             tier="fast", output_schema=None
         ):
             self.calls.append(messages)
-            sys_msg = messages[0]["content"]
-            if "# ACTIONS" in messages[1]["content"]:
-                if self.fail_first_turn2 and len(messages) == 2:
-                    self.fail_first_turn2 = False
-                    return LLMResult(text="not-json", model=self.model_id, used_thinking=False)
-                payload = {
-                    "action": "move:scald",
-                    "reason": "Dùng Scald ép sát thương và cầu burn đối thủ.",
-                    "team_plan": {
-                        "win_con": ["slowbro"],
-                        "pivot_support": ["corviknight"],
-                        "sack": ["pikachu"],
-                        "strategy": "Giữ Slowbro quét late game.",
-                    },
-                }
-                return LLMResult(text=json.dumps(payload, ensure_ascii=False), model=self.model_id)
-            assert sys_msg == COMMENTARY_SYSTEM_PROMPT
-            return LLMResult(
-                text=json.dumps(
-                    {
-                        "thought": "Locking in Scald for big pressure, chat!",
-                        "subtitle_vi": "Pha này tung Scald áp lực quá đẹp luôn cả nhà ơi!",
-                        "mood": "hype",
-                    },
-                    ensure_ascii=False,
-                ),
-                model=self.model_id,
-            )
+            assert "# ACTIONS" in messages[1]["content"]
+            if self.fail_first_turn2 and len(messages) == 2:
+                self.fail_first_turn2 = False
+                return LLMResult(text="not-json", model=self.model_id, used_thinking=False)
+            payload = {
+                "action": "move:scald",
+                "reason": "Dùng Scald ép sát thương và cầu burn đối thủ.",
+                "team_plan": {
+                    "win_con": ["slowbro"],
+                    "pivot_support": ["corviknight"],
+                    "sack": ["pikachu"],
+                    "strategy": "Giữ Slowbro quét late game.",
+                },
+            }
+            return LLMResult(text=json.dumps(payload, ensure_ascii=False), model=self.model_id)
 
     spy = _SplitSpyLLM()
     agent = GameAgent(llm=spy)
     assert agent.system_prompt == BATTLE_SYSTEM_PROMPT
-    assert agent.commentary_system_prompt == COMMENTARY_SYSTEM_PROMPT
 
     d1 = agent.decide("TA: Slowbro 100% | ĐỊCH: Heatran 100%", ["move:scald", "switch:corviknight"])
     assert d1.action == "move:scald"
@@ -622,44 +548,16 @@ def test_split_prompts_kv_cache_and_commentary() -> None:
         < u2.index("# RECENT LOG")
     )
 
-    # 3. MockLLMClient handles both Stream 1 (reason) and Stream 2 (commentate)
+    # 3. MockLLMClient handles tactical decision
     mock_llm = MockLLMClient()
     mock_agent = GameAgent(llm=mock_llm)
     md = mock_agent.decide("Obs mock", ["move:tackle"])
     assert md.action == "move:tackle" and len(md.reason) >= 5
-    mc = mock_agent.commentate(action=md.action, reason=md.reason, turn_events="Tackle hit!", battle_snapshot="HP 100%")
-    assert len(mc.thought) >= 5 and mc.mood in VALID_COMMENTARY_MOODS and not mc.used_fallback
-
-    # 4. commentate() append-only block caching & compaction at >=10 turns + start_episode reset
-    spy.calls.clear()
-    for i in range(11):
-        res = agent.commentate(action="move:scald", reason="Ép máu", turn_events=f"Turn {i+1}", battle_snapshot="Slowbro 80%")
-        assert res.mood == "hype" and not res.used_fallback
-        assert "Scald" in res.subtitle_vi
-    # Call #1 (index 0) has 2 msgs, Call #2 (index 1) extends Call #1 prefix, Call #11 (index 10) compacts to last 2 -> 6 msgs
-    assert len(spy.calls[0]) == 2
-    assert len(spy.calls[1]) == 4
-    assert spy.calls[1][:-1] == spy.calls[0] + [{"role": "assistant", "content": spy.calls[1][-2]["content"]}]
-    assert len(spy.calls[10]) == 6  # 1 system + 2 kept turns * 2 + 1 new user
-    agent.start_episode("new-ep")
-    assert len(agent._commentary_turns) == 0
-
-    # 5. commentate() never raises even on LLM exception/garbage output
-    class _BrokenLLM:
-        model_id = "broken"
-
-        def chat(self, *args, **kwargs):
-            raise RuntimeError("timeout")
-
-    broken_agent = GameAgent(llm=_BrokenLLM())
-    fb_c = broken_agent.commentate(action="move:scald", reason="Test")
-    assert fb_c.used_fallback and len(fb_c.thought) >= 5 and fb_c.mood in VALID_COMMENTARY_MOODS
     print("[OK] test_split_prompts_kv_cache_and_commentary")
 
 
 def test_web_capture_and_async_commentary_safety() -> None:
     import os
-    import threading
     from src.config import StreamConfig
     from src.preview import LivePreviewServer
     from src.web_capture import BrowserPreviewCapture, find_chromium_browser
@@ -670,33 +568,6 @@ def test_web_capture_and_async_commentary_safety() -> None:
         assert cfg.capture_web_preview is True
     if "THINK_INTERVAL_SEC" not in os.environ:
         assert cfg.think_interval_sec == 0.4
-
-    # Thread safety of GameAgent.commentate() under concurrent calls + episode reset
-    agent = GameAgent(llm=MockLLMClient())
-    agent.start_episode("concurrent-ep")
-    errors: list[Exception] = []
-
-    def _worker() -> None:
-        try:
-            for i in range(6):
-                res = agent.commentate(
-                    action="move:thunderbolt",
-                    reason="Ép máu nhanh",
-                    turn_events=f"Turn {i}",
-                    battle_snapshot="Pikachu 90%",
-                )
-                assert len(res.thought) >= 5
-        except Exception as exc:
-            errors.append(exc)
-
-    threads = [threading.Thread(target=_worker) for _ in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=5.0)
-    assert not errors, f"Concurrent commentate failed: {errors}"
-    agent.start_episode("clean-ep")
-    assert len(agent._commentary_turns) == 0
 
     browser_exe = find_chromium_browser()
     if browser_exe:
@@ -719,26 +590,7 @@ def test_web_capture_and_async_commentary_safety() -> None:
     print("[OK] test_web_capture_and_async_commentary_safety")
 
 
-def test_subtitle_exporter_srt() -> None:
-    from src.subtitles import SubtitleExporter, format_srt_time
-
-    assert format_srt_time(0.0) == "00:00:00,000"
-    assert format_srt_time(65.25) == "00:01:05,250"
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        srt_path = os.path.join(tmpdir, "sub.vi.srt")
-        exp = SubtitleExporter(srt_path, start_monotonic=100.0)
-        exp.add_cue("Lên sóng rồi đây cả nhà ơi!", at_sec=0.5, duration_sec=4.0)
-        exp.add_cue("Chốt hạ đòn khắc hệ cực cháy!", at_sec=2.0, duration_sec=3.0)
-        exp.close()
-        raw = Path(srt_path).read_text(encoding="utf-8")
-        assert "1\n00:00:00,500 --> 00:00:01,950\nLên sóng rồi đây cả nhà ơi!" in raw
-        assert "2\n00:00:02,000 --> 00:00:05,000\nChốt hạ đòn khắc hệ cực cháy!" in raw
-    print("[OK] test_subtitle_exporter_srt")
-
-
 if __name__ == "__main__":
-    test_knowledge_base()
     test_parse_json_loose()
     test_agent_and_dummy_battle_loop()
     test_agent_fallback_on_garbage()
@@ -753,5 +605,4 @@ if __name__ == "__main__":
     test_agent_parser_reflection_kb_and_forced_switch()
     test_split_prompts_kv_cache_and_commentary()
     test_web_capture_and_async_commentary_safety()
-    test_subtitle_exporter_srt()
     print("ALL CORE TESTS PASSED!")

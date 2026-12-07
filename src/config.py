@@ -23,9 +23,7 @@ class StreamConfig:
 
     # Persistence & output paths
     memory_path: str = field(default_factory=lambda: os.getenv("AI_MEMORY_PATH", "saves/ai_memory.json"))
-    knowledge_db_path: str = field(default_factory=lambda: os.getenv("AI_KNOWLEDGE_DB_PATH", "saves/knowledge.db"))
     trace_path: str = field(default_factory=lambda: os.getenv("AI_TRACE_PATH", ""))
-    subtitle_vi_path: str = field(default_factory=lambda: os.getenv("SUBTITLE_VI_PATH", ""))
     dry_run_output: str = field(default_factory=lambda: os.getenv("DRY_RUN_OUTPUT", "output_preview.mp4"))
 
     # Game backend settings

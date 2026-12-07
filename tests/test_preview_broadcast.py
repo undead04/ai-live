@@ -9,9 +9,7 @@ import requests
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.agent import DEFAULT_SYSTEM_PROMPT
 from src.game import DummyBattleGame
-from src.persona import DEFAULT_PERSONA
 import src.preview as preview_mod
 from src.preview import LivePreviewServer, infer_vtuber_mood
 
@@ -26,18 +24,6 @@ def test_infer_vtuber_mood() -> None:
     assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", last_won=True) == "hype"
     assert infer_vtuber_mood("PLAYING", "TA: Pikachu HP 80%", "Giữ nhịp ổn áp.") == "idle"
     print("[OK] test_infer_vtuber_mood")
-
-
-def test_aria_persona_and_prompt() -> None:
-    assert DEFAULT_PERSONA.name == "Aria"
-    assert DEFAULT_PERSONA.display_tag == "ARIA"
-    assert "Aria" in DEFAULT_SYSTEM_PROMPT
-    assert "cả nhà" in DEFAULT_SYSTEM_PROMPT
-    assert "LEGAL_ACTIONS" in DEFAULT_SYSTEM_PROMPT
-    assert '"threat_analysis"' in DEFAULT_SYSTEM_PROMPT
-    assert '"candidate_comparison"' in DEFAULT_SYSTEM_PROMPT
-    assert '"action_id"' in DEFAULT_SYSTEM_PROMPT
-    print("[OK] test_aria_persona_and_prompt")
 
 
 def test_dummy_battle_protocol() -> None:
@@ -84,7 +70,7 @@ def test_preview_broadcast_routes_and_security() -> None:
                 }
             )
 
-            # Minimalist YouTube Option A layout assertions
+            # Overlaid VTuber avatar above full-stage Showdown viewport (no chat/subtitles)
             r_root = requests.get(f"{base}/", timeout=5)
             assert r_root.status_code == 200
             assert "broadcast-stage" in r_root.text and "vtuber" in r_root.text
@@ -92,8 +78,8 @@ def test_preview_broadcast_routes_and_security() -> None:
             assert "game-viewport" in r_root.text
             assert "vtuber-column" in r_root.text
             assert "vtuber-status-card" in r_root.text
-            assert "speech-bubble" in r_root.text
-            assert "subtitle-vi-text" in r_root.text
+            assert "speech-bubble" not in r_root.text
+            assert "subtitle-vi-text" not in r_root.text
             assert "studio-bar" not in r_root.text
             assert "broadcast-header" not in r_root.text
 
@@ -148,10 +134,11 @@ def test_preview_broadcast_routes_and_security() -> None:
 
             r_css = requests.get(f"{base}/static/styles.css", timeout=5)
             assert r_css.status_code == 200 and ".broadcast-stage" in r_css.text
+            assert "z-index: 20" in r_css.text
 
             r_js = requests.get(f"{base}/static/app.js", timeout=5)
             assert r_js.status_code == 200 and "/api/state" in r_js.text
-            assert "pendingThought" in r_js.text and "MIN_SUBTITLE_DWELL_MS" in r_js.text
+            assert "subtitle-vi-text" not in r_js.text
 
             r_png = requests.get(f"{base}/assets/vtuber/idle.png", timeout=5)
             assert r_png.status_code == 200 and r_png.headers["Content-Type"].startswith("image/png")
@@ -201,58 +188,8 @@ def test_preview_broadcast_routes_and_security() -> None:
     print("[OK] test_preview_broadcast_routes_and_security")
 
 
-def test_speech_pacer_sanitizer_and_events() -> None:
-    from src.persona import (
-        SpeechPacer,
-        classify_speech_event,
-        format_display_action,
-        sanitize_commentary_reason,
-    )
-
-    assert format_display_action("move:flareblitz+tera") == "Flare Blitz (Tera)"
-    assert format_display_action("switch:scizor") == "Scizor"
-    assert format_display_action("move:uturn") == "U-turn"
-
-    raw_dbg = "move:flareblitz -> 116-137% HP (CHẮC CHẮN OHKO, đi sau) | MM: trụ đòn và hạ gục | NN:+25.7"
-    clean = sanitize_commentary_reason(raw_dbg)
-    for bad in ("move:", "% HP", "OHKO", "MM:", "NN:"):
-        assert bad not in clean, f"Found debug token '{bad}' in sanitized '{clean}'"
-
-    assert classify_speech_event("move:flareblitz", raw_dbg)[0] == "CLUTCH_KO"
-    assert classify_speech_event("move:scald", "", "Ta mất Slowbro")[0] == "LOST_MON"
-    assert classify_speech_event("move:moonblast+tera", "Đánh mạnh")[0] == "TERA_PLAY"
-    assert classify_speech_event("move:focusblast", "", "Focus Blast hụt rồi")[0] == "BAD_RNG"
-    assert classify_speech_event("switch:corviknight", "Đổi vào chịu đòn")[0] == "CLEAN_SWITCH"
-    assert classify_speech_event("move:scald", "Giữ áp lực")[0] == "CHAT_BANTER"
-
-    pacer = SpeechPacer(normal_cooldown_sec=4.8, high_cooldown_sec=1.6, idle_banter_sec=11.0)
-    pacer.mark_spoken(100.0)
-    assert pacer.can_speak("normal", 102.0) is False
-    assert pacer.can_speak("normal", 104.9) is True
-    assert pacer.can_speak("high", 101.0) is False
-    assert pacer.can_speak("high", 101.7) is True
-    assert pacer.can_speak("critical", 100.1) is True
-    assert pacer.should_idle_banter(105.0) is False
-    assert pacer.should_idle_banter(111.5) is True
-
-    seen_vi = set()
-    for _ in range(3):
-        en, vi, mood = pacer.pick_offline_line("CHAT_BANTER", "move:flareblitz")
-        assert mood in ("idle", "thinking", "hype", "panic", "smug", "salty", "ko")
-        for bad in ("move:", "switch:", "% HP", "OHKO", "MM:", "NN:"):
-            assert bad not in en and bad not in vi
-        seen_vi.add(vi)
-    assert len(seen_vi) == 3, "Expected anti-repeat to pick distinct lines"
-
-    en_idle, vi_idle, _ = pacer.pick_offline_line("IDLE_BANTER", "", waiting_mode="matchmaking")
-    assert en_idle and vi_idle
-    print("[OK] test_speech_pacer_sanitizer_and_events")
-
-
 if __name__ == "__main__":
     test_infer_vtuber_mood()
-    test_aria_persona_and_prompt()
     test_dummy_battle_protocol()
     test_preview_broadcast_routes_and_security()
-    test_speech_pacer_sanitizer_and_events()
     print("ALL PREVIEW BROADCAST TESTS PASSED!")

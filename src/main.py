@@ -1,17 +1,15 @@
-"""Main loop connecting BaseGame, GameAgent (LLM + BattleStatsStore), Renderer, and FFmpegStreamer."""
+"""Main loop connecting BaseGame, GameAgent (LLM), Renderer, and FFmpegStreamer."""
 
 import argparse
 import json
 import os
-from pathlib import Path
 import threading
 import time
-from typing import Any, Optional
+from typing import Optional
 
 from src.agent import AgentDecision, AgentMemory, GameAgent
 from src.config import StreamConfig
 from src.game import BaseGame, DummyBattleGame, Observation
-from src.knowledge import BattleStatsStore
 from src.llm import (
     BaseLLMClient,
     MockLLMClient,
@@ -19,11 +17,9 @@ from src.llm import (
     TransformersQwenClient,
     VLLMOpenAIClient,
 )
-from src.persona import DEFAULT_PERSONA, SpeechPacer, classify_speech_event
-from src.preview import ALL_VTUBER_MOODS, LivePreviewServer, infer_vtuber_mood
+from src.preview import LivePreviewServer, infer_vtuber_mood
 from src.renderer import StreamRenderer
 from src.streamer import FFmpegStreamer
-from src.subtitles import SubtitleExporter
 from src.trace import AgentTraceLogger
 from src.web_capture import BrowserPreviewCapture
 
@@ -39,18 +35,6 @@ def _load_memory(agent: GameAgent, config: StreamConfig) -> None:
         with open(config.memory_path, "r", encoding="utf-8") as f:
             agent.memory = AgentMemory.from_dict(json.load(f), default_goal=config.game_goal)
         print(f"[Persistence] Loaded AI memory from {config.memory_path}")
-
-
-def _compact_battle_snapshot(obs_text: str) -> str:
-    """Extract up to 3 compact active-field/HP lines (format + TA + ĐỊCH) for Stream 2 commentary."""
-    lines = [ln.strip() for ln in str(obs_text or "").splitlines() if ln.strip()]
-    priority = [
-        ln
-        for ln in lines
-        if any(tok in ln for tok in ("Định dạng:", "TA:", "ĐỊCH:", "Sân ta:", "Địch:", "Đang trên sân:", "Chủ lực:", "HP"))
-    ]
-    chosen = priority[:3] if priority else lines[:3]
-    return "\n".join(ln[:140] for ln in chosen)
 
 
 def _save_memory(agent: GameAgent, config: StreamConfig) -> None:
@@ -96,7 +80,7 @@ def _build_game(
 ) -> BaseGame:
     backend = (config.game_backend or "dummy").strip().lower()
     if backend == "showdown":
-        from src.showdown_game import ShowdownGame
+        from src.battle.game import ShowdownGame
 
         is_ladder = (config.showdown_opponent or "").strip().lower() == "ladder"
         return ShowdownGame(
@@ -162,25 +146,18 @@ def _extract_thinking_cues(obs_text: str) -> list[str]:
 
 def run(max_seconds: Optional[int] = None) -> None:
     config = StreamConfig()
-    kb = BattleStatsStore(config.knowledge_db_path)
-    stats = kb.get_battle_stats()
-    if stats["total"] > 0:
-        print(
-            f"[Stats] Battles={stats['total']} (W={stats['wins']}, L={stats['losses']}, "
-            f"WR={stats['win_rate'] * 100:.1f}%)"
-        )
     llm = _build_llm_client(config)
-    agent = GameAgent(llm=llm, stats_store=kb, game_goal=config.game_goal)
+    agent = GameAgent(llm=llm, game_goal=config.game_goal)
     _load_memory(agent, config)
     tracer = AgentTraceLogger(config.trace_path, mode="a")
     if tracer.enabled:
         print(f"[Trace] Logging AI agent trace to {config.trace_path}")
 
     game: BaseGame = _build_game(config)
-    print(f"[Init] BattleStatsStore ready ({kb.count()} battles) | Game={type(game).__name__}")
+    print(f"[Init] Game={type(game).__name__}")
 
     renderer = StreamRenderer(config.width, config.height)
-    renderer.set_thought(DEFAULT_PERSONA.greeting)
+    renderer.set_thought("")
 
     need_web_capture = config.mode in ("rtmp", "dry_run") and config.capture_web_preview
     preview: Optional[LivePreviewServer] = None
@@ -230,39 +207,17 @@ def run(max_seconds: Optional[int] = None) -> None:
     latest_obs_text = ""
     latest_thinking_cues: list[str] = []
     latest_action = ""
-    latest_thought = DEFAULT_PERSONA.greeting
-    latest_subtitle_vi = DEFAULT_PERSONA.greeting_vi or DEFAULT_PERSONA.greeting
-    latest_mood_override = ""
-    last_commented_log_len = 0
-    commentary_seq = 0
-    commentary_busy = False
-    pending_commentary_job: Optional[tuple[int, str, str, str, str, str]] = None
+    latest_thought = ""
     last_battle_won: Optional[bool] = None
     seen_scout_lines: set[str] = set()
-    wins_count = int(stats.get("wins", 0))
-    losses_count = int(stats.get("losses", 0))
-
-    session_start_mono = time.monotonic()
-    speech_pacer = SpeechPacer()
-    speech_pacer.mark_spoken(session_start_mono)
-    if config.subtitle_vi_path.strip():
-        sub_vi_path = config.subtitle_vi_path.strip()
-    elif config.mode == "dry_run":
-        sub_vi_path = str(Path(config.dry_run_output).with_suffix("")) + ".vi.srt"
-    else:
-        sub_vi_path = "saves/subtitles_vi.srt"
-    sub_exporter = SubtitleExporter(sub_vi_path, start_monotonic=session_start_mono)
-    if sub_exporter.enabled:
-        print(f"[Subtitles] Exporting Vietnamese SRT to {sub_vi_path}", flush=True)
-        sub_exporter.add_cue(latest_subtitle_vi, at_sec=0.0)
+    wins_count = 0
+    losses_count = 0
 
     def _push_preview_state(status_str: str) -> None:
         if preview is None or stop_event.is_set():
             return
         with state_lock:
             thought_txt = latest_thought
-            sub_vi_txt = latest_subtitle_vi
-            mood_ovr = latest_mood_override
             obs_txt = latest_obs_text
             cues_copy = list(latest_thinking_cues)
             act_txt = latest_action
@@ -271,29 +226,17 @@ def run(max_seconds: Optional[int] = None) -> None:
             won_flag = last_battle_won
             w_cnt = wins_count
             l_cnt = losses_count
-        if (
-            status_str == "THINKING"
-            or brain_txt == "DEEP-THINK"
-            or won_flag is not None
-            or mood_ovr not in ALL_VTUBER_MOODS
-        ):
-            mood = infer_vtuber_mood(status_str, obs_txt, thought_txt, last_won=won_flag)
-        else:
-            mood = mood_ovr
-        try:
-            kb_total = kb.count()
-        except Exception:
-            return
+        mood = infer_vtuber_mood(status_str, obs_txt, thought_txt, last_won=won_flag)
         if stop_event.is_set():
             return
         preview.update_state(
             {
                 "status": status_str,
                 "mood": mood,
-                "character_name": DEFAULT_PERSONA.display_tag,
+                "character_name": "ARIA",
                 "brain_label": brain_txt,
                 "step_count": agent.memory.step_count,
-                "kb_count": kb_total,
+                "kb_count": 0,
                 "wins": w_cnt,
                 "losses": l_cnt,
                 "subgoal": (
@@ -302,7 +245,6 @@ def run(max_seconds: Optional[int] = None) -> None:
                     or agent.memory.grand_goal
                 ),
                 "thought": thought_txt,
-                "subtitle_vi": sub_vi_txt,
                 "last_action": act_txt,
                 "recent_actions": actions_copy,
                 "thinking_cues": cues_copy,
@@ -311,7 +253,7 @@ def run(max_seconds: Optional[int] = None) -> None:
         )
 
     def _finish_battle_and_reset() -> None:
-        nonlocal ep_turns, ep_fallbacks, ep_has_scouting, ep_start_time, last_battle_won, wins_count, losses_count, latest_thought, latest_subtitle_vi, latest_mood_override, last_commented_log_len, commentary_seq
+        nonlocal ep_turns, ep_fallbacks, ep_has_scouting, ep_start_time, last_battle_won, wins_count, losses_count, latest_thought
         res = game.result()
         if res is not None:
             won, summary = res
@@ -319,21 +261,14 @@ def run(max_seconds: Optional[int] = None) -> None:
             delay_sec = config.post_battle_delay_sec if (preview is not None or streamer is not None) else 0.0
 
             with state_lock:
-                commentary_seq += 1
                 last_battle_won = won
-                latest_mood_override = ""
                 if won:
                     wins_count += 1
-                    latest_thought, latest_subtitle_vi = DEFAULT_PERSONA.random_win_pair()
+                    latest_thought = summary
                 else:
                     losses_count += 1
-                    latest_thought, latest_subtitle_vi = DEFAULT_PERSONA.random_loss_pair()
-                vi_cue = latest_subtitle_vi
+                    latest_thought = summary
                 renderer.set_thought(latest_thought)
-                w_snap = wins_count
-                l_snap = losses_count
-            speech_pacer.mark_spoken(time.monotonic())
-            sub_exporter.add_cue(vi_cue)
 
             if preview is not None:
                 proto = game.get_battle_protocol()
@@ -345,11 +280,6 @@ def run(max_seconds: Optional[int] = None) -> None:
                 )
                 _push_preview_state("PLAYING")
 
-            agent.learn_from_result(
-                summary,
-                won,
-                battle_log=log,
-            )
             telem = game.battle_telemetry() or {}
             if tracer.enabled:
                 tracer.log_battle_end(
@@ -376,54 +306,11 @@ def run(max_seconds: Optional[int] = None) -> None:
         ep_fallbacks = 0
         ep_has_scouting = False
         ep_start_time = time.monotonic()
-        last_commented_log_len = 0
-        with state_lock:
-            commentary_seq += 1
-            latest_mood_override = ""
         seen_scout_lines.clear()
         game.reset()
 
-    def _run_commentary_loop() -> None:
-        nonlocal latest_thought, latest_subtitle_vi, latest_mood_override, commentary_busy, pending_commentary_job
-        try:
-            while not stop_event.is_set():
-                with state_lock:
-                    job = pending_commentary_job
-                    pending_commentary_job = None
-                    if job is None:
-                        commentary_busy = False
-                        return
-                seq_id, action_str, reason_str, events_str, snap_str, event_tag = job
-                commentary = agent.commentate(
-                    action=action_str,
-                    reason=reason_str,
-                    turn_events=events_str,
-                    battle_snapshot=snap_str,
-                    event_tag=event_tag,
-                )
-                if stop_event.is_set():
-                    return
-                vi_line = (commentary.subtitle_vi or "").strip() or commentary.thought
-                with state_lock:
-                    if seq_id != commentary_seq or last_battle_won is not None or stop_event.is_set():
-                        continue
-                    renderer.set_thought(commentary.thought)
-                    latest_thought = commentary.thought
-                    latest_subtitle_vi = vi_line
-                    latest_mood_override = commentary.mood
-                speech_pacer.mark_spoken(time.monotonic())
-                sub_exporter.add_cue(vi_line)
-                _push_preview_state("PLAYING")
-        except Exception:
-            if not stop_event.is_set():
-                raise
-        finally:
-            with state_lock:
-                pending_commentary_job = None
-                commentary_busy = False
-
     def think_worker() -> None:
-        nonlocal is_thinking, is_waiting, last_decision_time, brain_label, ep_turns, ep_fallbacks, ep_has_scouting, ep_start_time, latest_obs_text, latest_thinking_cues, latest_action, latest_thought, latest_subtitle_vi, latest_mood_override, last_commented_log_len, commentary_seq, commentary_busy, pending_commentary_job, last_battle_won
+        nonlocal is_thinking, is_waiting, last_decision_time, brain_label, ep_turns, ep_fallbacks, ep_has_scouting, ep_start_time, latest_obs_text, latest_thinking_cues, latest_action, latest_thought, last_battle_won
         try:
             obs = game.observe()
             if obs.done:
@@ -525,8 +412,8 @@ def run(max_seconds: Optional[int] = None) -> None:
                 replan_reason=replan_reason,
             )
             with state_lock:
-                latest_mood_override = ""
                 latest_action = decision.action
+                latest_thought = decision.thought or decision.reason
                 latest_thinking_cues = _extract_thinking_cues(obs.text)
                 recent_actions.append(decision.action)
                 if len(recent_actions) > 10:
@@ -537,6 +424,7 @@ def run(max_seconds: Optional[int] = None) -> None:
                     brain_label = "MOCK-AI"
                 else:
                     brain_label = (decision.model or llm.model_id or "LLM").split("/")[-1].upper()
+                renderer.set_thought(latest_thought)
                 last_decision_time = time.monotonic()
 
             step_obs = game.step(decision.action)
@@ -551,40 +439,11 @@ def run(max_seconds: Optional[int] = None) -> None:
             if step_obs.done:
                 _finish_battle_and_reset()
             else:
+                with state_lock:
+                    latest_obs_text = step_obs.text or obs.text
                 if preview is not None:
                     preview.update_battle_protocol(game.get_battle_protocol())
                 _push_preview_state("PLAYING")
-                log_lines = [ln.strip() for ln in raw_battle_log.splitlines() if ln.strip()]
-                if last_commented_log_len > len(log_lines):
-                    last_commented_log_len = 0
-                turn_events = "\n".join(log_lines[last_commented_log_len:][-8:])
-                last_commented_log_len = len(log_lines)
-                snapshot = _compact_battle_snapshot(step_obs.text or obs.text)
-                event_tag, priority, _ = classify_speech_event(
-                    decision.action,
-                    decision.reason or decision.thought,
-                    turn_events,
-                    step_obs.text or obs.text,
-                )
-                now_sp = time.monotonic()
-                if speech_pacer.can_speak(priority, now_sp):
-                    speech_pacer.mark_spoken(now_sp)
-                    with state_lock:
-                        commentary_seq += 1
-                        my_seq = commentary_seq
-                        pending_commentary_job = (
-                            my_seq,
-                            decision.action,
-                            decision.reason or decision.thought,
-                            turn_events,
-                            snapshot,
-                            event_tag,
-                        )
-                        spawn_commentary = not commentary_busy
-                        if spawn_commentary:
-                            commentary_busy = True
-                    if spawn_commentary:
-                        threading.Thread(target=_run_commentary_loop, daemon=True).start()
         except Exception as exc:
             print(f"[ThinkWorker] Unexpected error: {exc}", flush=True)
         finally:
@@ -645,7 +504,7 @@ def run(max_seconds: Optional[int] = None) -> None:
                     recent_actions=actions_snapshot,
                     status_label=status,
                     step_count=agent.memory.step_count,
-                    kb_facts=kb.count(),
+                    kb_facts=0,
                     scene="BATTLE",
                     brain_label=current_brain,
                     session_turns=len(agent.memory.session_turns),
@@ -658,26 +517,6 @@ def run(max_seconds: Optional[int] = None) -> None:
                 preview.update_frame(rgb_bytes)
                 if frame_count % 6 == 0:
                     _push_preview_state(status)
-
-            if frame_count % 15 == 0 and not currently_thinking and speech_pacer.should_idle_banter(loop_start):
-                with state_lock:
-                    can_idle = (not commentary_busy) and (last_battle_won is None) and (not stop_event.is_set())
-                if can_idle:
-                    waiting_mode = "matchmaking" if currently_waiting else "opponent_thinking"
-                    en_line, vi_line, mood = speech_pacer.pick_offline_line(
-                        "IDLE_BANTER",
-                        "",
-                        waiting_mode=waiting_mode,
-                    )
-                    speech_pacer.mark_spoken(loop_start)
-                    with state_lock:
-                        if last_battle_won is None and not stop_event.is_set():
-                            renderer.set_thought(en_line)
-                            latest_thought = en_line
-                            latest_subtitle_vi = vi_line
-                            latest_mood_override = mood
-                    sub_exporter.add_cue(vi_line)
-                    _push_preview_state("WAITING" if currently_waiting else "PLAYING")
 
             if (loop_start - last_save_time) >= config.auto_save_interval_sec:
                 _save_memory(agent, config)
@@ -692,9 +531,7 @@ def run(max_seconds: Optional[int] = None) -> None:
     finally:
         stop_event.set()
         _save_memory(agent, config)
-        sub_exporter.close()
         tracer.close()
-        kb.close()
         if web_capture is not None:
             web_capture.stop()
         if preview is not None:
@@ -793,12 +630,6 @@ if __name__ == "__main__":
         help="Output MP4 file path when --mode dry_run is active",
     )
     parser.add_argument(
-        "--subtitle-vi",
-        type=str,
-        default=None,
-        help="Output Vietnamese .srt subtitle file path",
-    )
-    parser.add_argument(
         "--no-browser-capture",
         action="store_true",
         help="Disable Chromium/Edge Web Broadcast Studio capture and use StreamRenderer canvas",
@@ -837,8 +668,6 @@ if __name__ == "__main__":
         os.environ["STREAM_MODE"] = args.mode
     if args.output:
         os.environ["DRY_RUN_OUTPUT"] = args.output
-    if args.subtitle_vi:
-        os.environ["SUBTITLE_VI_PATH"] = args.subtitle_vi
     if args.no_browser_capture:
         os.environ["CAPTURE_WEB_PREVIEW"] = "0"
     run(max_seconds=args.max_seconds)

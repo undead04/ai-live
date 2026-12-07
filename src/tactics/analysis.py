@@ -1,68 +1,40 @@
 """Battle-level tactical scoring and team-role summaries."""
 
-from dataclasses import dataclass, field
-import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 from poke_env.battle.abstract_battle import AbstractBattle
-from poke_env.battle.effect import Effect
-from poke_env.battle.field import Field
 from poke_env.battle.move import Move
 from poke_env.battle.move_category import MoveCategory
 from poke_env.battle.pokemon import Pokemon
-from poke_env.battle.pokemon_type import PokemonType
-from poke_env.battle.side_condition import SideCondition
-from poke_env.battle.status import Status
-from poke_env.battle.weather import Weather
-from poke_env.data import GenData
 from src.battle_scouting import randbats_info
 from src.pokedex_knowledge import (
-    ABILITY_TYPE_IMMUNITIES,
-    ABILITY_TYPE_RESISTANCES,
-    ITEM_SPEED_MULT,
-    ITEM_TYPE_IMMUNITIES,
-    MOLD_BREAKER_ABILITIES,
     _norm_id,
     defensive_risk,
-    effective_move_multiplier,
     known_item,
-    safe_move_flags,
     safe_move_priority,
 )
 
 from src.tactics.constants import (
-    _TYPE_BOOST_ITEMS,
     _SETUP_MOVES,
     _HEAL_MOVES,
     _HAZARD_BY_SC,
-    _SCREEN_SCS,
-    _SUN_WEATHERS,
-    _RAIN_WEATHERS,
-    _FIXED_LEVEL_MOVES,
-    _POWDER_MOVES,
-    _STATUS_MOVE_FALLBACK,
-    _CHOICE_ITEMS,
     _OFFENSE_ITEMS,
     _REMOVAL_MOVES,
     _HAZARD_MOVES,
     _ANTI_SETUP_STATUS,
     _ANTI_SETUP_DAMAGE,
     _PIVOT_MOVES,
-    _PROTECT_MOVES,
     _STALL_PASSIVE_MOVES,
 )
-from src.tactics.models import DamageEstimate, ActionCandidate, ScoredAction, TacticalReport
+from src.tactics.models import DamageEstimate, ScoredAction, TacticalReport
 from src.tactics.damage import (
-    resolve_z_move_power,
     resolve_mega_profile,
     _stage_mult,
-    _estimate_stat,
     _has_trick_room,
     _effective_speed,
     _is_faster,
     _hp_pct,
-    _expected_hits,
-    _ko_label,
     estimate_damage_pct,
+    estimate_end_of_turn_chip_pct,
     estimate_opponent_threat,
     check_field_noop,
 )
@@ -75,6 +47,7 @@ from src.tactics.evaluation import (
     _extract_action_move_id,
     _apply_stall_loop_penalty,
 )
+from src.tactics.whatif import simulate_whatif
 
 def analyze_battle_tactics(
     battle: AbstractBattle,
@@ -497,6 +470,13 @@ def analyze_battle_tactics(
             )
             haz_suffix = f", {haz_note}" if haz_note else ""
             sw_spd_tag = "nhanh hơn" if mon_outspeeds else "chậm hơn"
+            survival_tag = ""
+            if opp is not None:
+                if (haz_pct + sw_max) >= mon_hp:
+                    survival_tag = " [NGẤT KHI ĐỔI VÀO!]"
+                elif not mon_outspeeds and sw_max > 0.0 and (haz_pct + 2.0 * sw_max) >= mon_hp:
+                    survival_tag = " [CHẾT TRƯỚC KHI ĐÁNH!]"
+                    sw_score -= 18.0
 
             scored.append(
                 ScoredAction(
@@ -504,7 +484,7 @@ def analyze_battle_tactics(
                     score=sw_score,
                     summary=(
                         f"{label} -> chịu ~{sw_min:.0f}-{sw_max:.0f}%{haz_suffix}, "
-                        f"phản công ~{best_counter:.0f}% ({sw_spd_tag}){wincon_tag}"
+                        f"phản công ~{best_counter:.0f}% ({sw_spd_tag}){wincon_tag}{survival_tag}"
                     ),
                     is_noop=False,
                     gimmick="switch_urgent" if is_urgent else "",
@@ -691,6 +671,53 @@ def analyze_battle_tactics(
         lines.append("- DỰ BÁO 2 LƯỢT (B2):")
         for bn in b2_notes:
             lines.append(f"  * {bn}")
+    if me is not None:
+        own_eot = estimate_end_of_turn_chip_pct(me, battle)
+        if own_eot >= 6.0 and me_hp <= own_eot + 15.0:
+            lines.append(f"- Cảnh báo chip cuối lượt (ta): -{own_eot:.0f}% HP (còn {me_hp:.0f}% HP)")
+    if opp is not None:
+        opp_eot = estimate_end_of_turn_chip_pct(opp, battle)
+        if opp_eot >= 6.0 and opp_hp <= opp_eot + 5.0:
+            lines.append(f"- Địch sắp ngất vì chip cuối lượt (-{opp_eot:.0f}% HP, còn {opp_hp:.0f}% HP)")
+        if _opponent_can_setup(opp, opp_off_boost):
+            top_sw = next((s for s in ranked if s.label.startswith("switch:") and not s.faints_on_switch), None)
+            if top_sw is not None and top_sw.label in label_map:
+                sw_mon = getattr(label_map[top_sw.label], "order", None)
+                if isinstance(sw_mon, Pokemon):
+                    wi_setup = simulate_whatif(
+                        battle,
+                        own_mon=sw_mon,
+                        opp_mon=opp,
+                        opp_boosts={"atk": 1, "spa": 1},
+                        entry_hazard_pct=top_sw.entry_hazard_dmg_pct,
+                    )
+                    if not wi_setup.survives_before_acting:
+                        lines.append(
+                            f"- Cảnh báo Setup (+1): Nếu {opp.species} +1, {sw_mon.species} đổi vào có thể bị hạ "
+                            f"({wi_setup.incoming_min_pct:.0f}-{wi_setup.incoming_max_pct:.0f}% HP)"
+                        )
+
+    if win_con_set:
+        bench_opps = [
+            m for m in (getattr(battle, "opponent_team", None) or {}).values()
+            if m is not opp and not getattr(m, "fainted", False)
+        ]
+        own_wcs = [
+            m for m in (getattr(battle, "team", None) or {}).values()
+            if _norm_id(getattr(m, "species", "")) in win_con_set and not getattr(m, "fainted", False)
+        ]
+        bench_warns = 0
+        for wc_mon in own_wcs:
+            for b_opp in bench_opps:
+                if bench_warns >= 2:
+                    break
+                wi_bench = simulate_whatif(battle, own_mon=wc_mon, opp_mon=b_opp)
+                if not wi_bench.survives_before_acting:
+                    lines.append(
+                        f"- Cảnh báo Bench địch: {b_opp.species} đe doạ Win-con {wc_mon.species} "
+                        f"({wi_bench.incoming_min_pct:.0f}-{wi_bench.incoming_max_pct:.0f}% HP)"
+                    )
+                    bench_warns += 1
     if last_action.startswith("switch:") and has_non_noop_move and not has_urgent_switch:
         lines.append("- Lưu ý: Lượt trước vừa đổi Pokémon — hạn chế đổi tiếp để tránh mất nhịp!")
     if masked_actions:

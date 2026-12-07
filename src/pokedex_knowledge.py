@@ -1,9 +1,6 @@
-"""Deterministic static Pokédex knowledge (Abilities, Items, Move effects, Stats, Matchups)."""
+"""Deterministic static Pokédex knowledge (Immunities, Move effects, Stats, Matchups)."""
 
-import functools
-import json
 import math
-from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -11,10 +8,8 @@ from poke_env.battle.field import Field
 from poke_env.battle.move import Move
 from poke_env.battle.move_category import MoveCategory
 from poke_env.battle.pokemon import Pokemon
-from poke_env.battle.pokemon_type import PokemonType
 from poke_env.battle.side_condition import SideCondition
 from poke_env.battle.status import Status
-from poke_env.data import GenData
 
 
 def _safe_move_attr(move: Move, attr: str, default: Any = None) -> Any:
@@ -82,97 +77,6 @@ ABILITY_TYPE_RESISTANCES: Dict[str, Dict[str, float]] = {
     "fluffy": {"FIRE": 2.0},
 }
 
-ABILITY_NOTES: Dict[str, str] = {
-    "levitate": "miễn nhiễm đòn GROUND",
-    "eartheater": "miễn nhiễm & hồi HP khi dính GROUND",
-    "flashfire": "miễn nhiễm đòn FIRE & tăng lực FIRE",
-    "wellbakedbody": "miễn nhiễm FIRE & tăng Def",
-    "waterabsorb": "miễn nhiễm & hồi HP khi dính WATER",
-    "stormdrain": "miễn nhiễm WATER & tăng SpA",
-    "dryskin": "miễn nhiễm WATER (yếu FIRE x1.25)",
-    "voltabsorb": "miễn nhiễm & hồi HP khi dính ELECTRIC",
-    "lightningrod": "miễn nhiễm ELECTRIC & tăng SpA",
-    "motordrive": "miễn nhiễm ELECTRIC & tăng Speed",
-    "sapsipper": "miễn nhiễm GRASS & tăng Atk",
-    "goodasgold": "miễn nhiễm chiêu trạng thái",
-    "thickfat": "giảm 50% sát thương FIRE & ICE",
-    "heatproof": "giảm 50% sát thương FIRE",
-    "purifyingsalt": "miễn nhiễm trạng thái xấu & kháng GHOST 50%",
-    "fluffy": "giảm 50% đòn tiếp xúc, yếu FIRE x2",
-    "intimidate": "giảm Atk địch khi ra sân",
-    "regenerator": "hồi 33% HP khi rút về",
-    "unaware": "bỏ qua boost chỉ số của địch",
-    "multiscale": "giảm 50% sát thương khi đầy HP",
-    "disguise": "chặn đòn đánh đầu tiên",
-    "sturdy": "không bị OHKO khi đầy HP",
-    "prankster": "chiêu trạng thái +1 ưu tiên",
-    "speedboost": "tăng Speed cuối mỗi lượt",
-    "magicbounce": "phản lại chiêu trạng thái/bẫy",
-    "magicguard": "miễn sát thương gián tiếp (bẫy/độc/bỏng)",
-    "roughskin": "gây sát thương khi bị đánh tiếp xúc",
-    "ironbarbs": "gây sát thương khi bị đánh tiếp xúc",
-    "protean": "đổi hệ theo chiêu dùng",
-    "libero": "đổi hệ theo chiêu dùng",
-    "moldbreaker": "xuyên Ability phòng thủ địch",
-    "teravolt": "xuyên Ability phòng thủ địch",
-    "turboblaze": "xuyên Ability phòng thủ địch",
-    "soundproof": "miễn nhiễm đòn âm thanh",
-    "bulletproof": "miễn nhiễm đòn đạn/bom",
-    "windrider": "miễn nhiễm đòn gió & tăng Atk",
-    "overcoat": "miễn nhiễm chiêu bột & thời tiết",
-    "damp": "chặn đòn tự nổ",
-    "wonderguard": "chỉ trúng đòn siêu hiệu quả",
-    "limber": "miễn nhiễm tê liệt (PAR)",
-    "waterveil": "miễn nhiễm bỏng (BRN)",
-    "waterbubble": "x2 đòn WATER, giảm 50% FIRE, miễn nhiễm BRN",
-    "immunity": "miễn nhiễm độc (PSN/TOX)",
-    "pastelveil": "miễn nhiễm độc (PSN/TOX)",
-    "insomnia": "miễn nhiễm ngủ (SLP)",
-    "vitalspirit": "miễn nhiễm ngủ (SLP)",
-    "sweetveil": "miễn nhiễm ngủ (SLP)",
-    "comatose": "miễn nhiễm trạng thái xấu khác",
-    "corrosion": "gây độc xuyên thép & độc",
-    "thermalexchange": "tăng Atk khi dính FIRE, miễn nhiễm BRN",
-    "hugepower": "x2 Atk vật lý",
-    "purepower": "x2 Atk vật lý",
-    "technician": "x1.5 lực đòn BP <= 60",
-    "toughclaws": "x1.3 lực đòn tiếp xúc",
-    "sharpness": "x1.5 lực đòn chém",
-    "sheerforce": "x1.3 lực đòn có hiệu ứng phụ",
-    "adaptability": "STAB tăng từ x1.5 lên x2",
-    "shadowshield": "giảm 50% sát thương khi đầy HP",
-}
-
-_EXCLUDED_TYPES = {"THREE_QUESTION_MARKS", "STELLAR"}
-
-_DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "showdown"
-
-ITEM_NOTES: Dict[str, str] = {
-    "choicescarf": "x1.5 Speed, khóa 1 chiêu đầu tiên",
-    "choiceband": "x1.5 Atk, khóa 1 chiêu đầu tiên",
-    "choicespecs": "x1.5 SpA, khóa 1 chiêu đầu tiên",
-    "leftovers": "hồi 1/16 HP mỗi cuối lượt",
-    "lifeorb": "tăng 30% sát thương đòn đánh, mất 10% HP",
-    "focussash": "sống sót còn 1 HP khi đầy HP",
-    "assaultvest": "x1.5 SpD, không dùng được chiêu trạng thái",
-    "eviolite": "x1.5 Def & SpD nếu chưa tiến hóa tối đa",
-    "heavydutyboots": "miễn sát thương & hiệu ứng bẫy khi ra sân",
-    "rockyhelmet": "gây 1/6 HP sát thương khi bị đánh tiếp xúc",
-    "airballoon": "miễn nhiễm đòn GROUND cho tới khi bị trúng đòn",
-    "sitrusberry": "hồi 25% HP khi tụt xuống <= 50% HP",
-    "lumberry": "tự giải trạng thái xấu 1 lần",
-    "blacksludge": "hồi 1/16 HP cho hệ POISON (hệ khác mất HP)",
-    "expertbelt": "tăng 20% sát thương đòn siêu hiệu quả",
-    "weaknesspolicy": "+2 Atk/SpA khi trúng đòn siêu hiệu quả",
-    "boosterenergy": "kích hoạt Protosynthesis / Quark Drive ngay",
-    "ironball": "giảm 50% Speed và ép tiếp đất (mất miễn nhiễm GROUND)",
-    "flameorb": "tự gây bỏng cuối lượt",
-    "toxicorb": "tự gây độc nặng cuối lượt",
-    "lightclay": "kéo dài Reflect / Light Screen lên 8 lượt",
-    "redcard": "ép địch đổi Pokémon khi bị đánh trúng",
-    "ejectbutton": "tự đổi Pokémon về khi bị đánh trúng",
-}
-
 ITEM_SPEED_MULT: Dict[str, float] = {
     "choicescarf": 1.5,
     "ironball": 0.5,
@@ -185,24 +89,6 @@ ITEM_TYPE_IMMUNITIES: Dict[str, str] = {
 GROUNDING_ITEMS = {"ironball"}
 
 
-@functools.lru_cache(maxsize=4)
-def _load_text_db(kind: str) -> Dict[str, Dict[str, str]]:
-    """Load exported Showdown text JSON (`abilities` or `items`), returning {} on missing/bad file."""
-    path = _DATA_DIR / f"{kind}.json"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, ValueError, TypeError):
-        return {}
-
-
-def _truncate(text: str, max_len: int = 110) -> str:
-    clean = " ".join(str(text).split())
-    if len(clean) <= max_len:
-        return clean
-    return clean[: max_len - 1].rstrip() + "…"
-
-
 def known_item(mon: Optional[Pokemon]) -> str:
     """Return normalized item ID if revealed/present, else empty string."""
     if mon is None:
@@ -211,32 +97,6 @@ def known_item(mon: Optional[Pokemon]) -> str:
     if not nid or nid == "unknownitem":
         return ""
     return nid
-
-
-def describe_ability(ability_id: Optional[str]) -> str:
-    """Return Vietnamese note if available, else truncated Showdown shortDesc, else ''."""
-    aid = _norm_id(ability_id)
-    if not aid:
-        return ""
-    if aid in ABILITY_NOTES:
-        return ABILITY_NOTES[aid]
-    entry = _load_text_db("abilities").get(aid)
-    if isinstance(entry, dict) and entry.get("shortDesc"):
-        return _truncate(entry["shortDesc"])
-    return ""
-
-
-def describe_item(item_id: Optional[str]) -> str:
-    """Return Vietnamese note if available, else truncated Showdown shortDesc, else ''."""
-    iid = _norm_id(item_id)
-    if not iid or iid == "unknownitem":
-        return ""
-    if iid in ITEM_NOTES:
-        return ITEM_NOTES[iid]
-    entry = _load_text_db("items").get(iid)
-    if isinstance(entry, dict) and entry.get("shortDesc"):
-        return _truncate(entry["shortDesc"])
-    return ""
 
 
 def effective_move_multiplier(
@@ -485,6 +345,18 @@ def compare_speed(me: Pokemon, opp: Optional[Pokemon], battle: Optional[Any] = N
             trick_room = True
             field_notes.append("Trick Room (chậm đi trước)")
 
+    try:
+        from src.tactics.smogon_calc import calculate_smogon_stats
+
+        sm_me = calculate_smogon_stats(me, battle=battle, own_side=True)
+        sm_opp = calculate_smogon_stats(opp, battle=battle, own_side=False)
+        if sm_me is not None:
+            me_eff = sm_me[0]["spe"]
+        if sm_opp is not None:
+            opp_eff = sm_opp[0]["spe"]
+    except Exception:
+        pass
+
     item_notes: List[str] = []
     if me_item_mult != 1.0:
         item_notes.append(f"Ta: {me_item} x{me_item_mult:g}")
@@ -557,6 +429,22 @@ def estimate_speed_range(
         if SideCondition.TAILWIND in conditions:
             low *= 2.0
             high *= 2.0
+        # Apply weather/terrain/ability speed multipliers (Chlorophyll, Swift Swim, Sand Rush, Paradox, etc.)
+        try:
+            from src.tactics.smogon_calc import calculate_smogon_stats
+
+            sm_no_item = calculate_smogon_stats(mon, battle=battle, own_side=side_is_own, ignore_item=True)
+            if sm_no_item is not None:
+                st_map, raw_map = sm_no_item
+                # Factor out stage/PAR/Tailwind already applied above by comparing against pure ability/weather/terrain
+                base_expected = raw_map["spe"] * stage_mult * (0.5 if getattr(mon, "status", None) == Status.PAR else 1.0) * (2.0 if SideCondition.TAILWIND in conditions else 1.0)
+                if base_expected > 0:
+                    extra_mult = st_map["spe"] / base_expected
+                    if abs(extra_mult - 1.0) > 0.05:
+                        low *= extra_mult
+                        high *= extra_mult
+        except Exception:
+            pass
 
     return (int(math.floor(low)), int(math.ceil(high)), uncertain_item)
 
@@ -620,52 +508,3 @@ def best_move_summary(mon: Pokemon, opp: Optional[Pokemon]) -> str:
         return "không có chiêu hiệu quả"
     stab_txt = " STAB" if best_stab else ""
     return f"đánh tốt nhất: {best_mv.id} (x{best_mult:g}{stab_txt})"
-
-
-def summarize_pokemon_profile(species: str, gen: int = 9) -> str:
-    """Reusable static Pokédex profile for future AI Team Builder & battle inspection."""
-    sp_id = _norm_id(species)
-    pokedex = GenData.from_gen(gen).pokedex
-    entry: Optional[Dict[str, Any]] = pokedex.get(sp_id)
-    if entry is None:
-        return f"Không tìm thấy dữ liệu Pokédex cho '{species}'."
-
-    mon = Pokemon(gen=gen, species=sp_id)
-    types_str = "/".join(t.name for t in (mon.types or []) if t is not None) or "?"
-    bs = mon.base_stats or {}
-    stats_str = (
-        f"HP {bs.get('hp', '?')}/Atk {bs.get('atk', '?')}/Def {bs.get('def', '?')}/"
-        f"SpA {bs.get('spa', '?')}/SpD {bs.get('spd', '?')}/Spe {bs.get('spe', '?')}"
-    )
-
-    ab_entries = entry.get("abilities") or {}
-    ab_parts: List[str] = []
-    for ab_name in ab_entries.values():
-        ab_id = _norm_id(str(ab_name))
-        note = describe_ability(ab_id)
-        ab_parts.append(f"{ab_name} ({note})" if note else str(ab_name))
-
-    weak: List[str] = []
-    resist: List[str] = []
-    for pt in PokemonType:
-        if pt.name in _EXCLUDED_TYPES:
-            continue
-        try:
-            m = float(mon.damage_multiplier(pt))
-        except Exception:
-            continue
-        if m >= 2.0:
-            weak.append(f"{pt.name} x{m:g}")
-        elif m == 0.0:
-            resist.append(f"{pt.name} x0")
-        elif m < 1.0:
-            resist.append(f"{pt.name} x{m:g}")
-
-    lines = [
-        f"{entry.get('name', species)} ({types_str})",
-        f"Base Stats: {stats_str}",
-        f"Ability: {', '.join(ab_parts) or 'Không rõ'}",
-        f"Điểm yếu: {', '.join(weak) or 'Không'}",
-        f"Kháng/Miễn nhiễm: {', '.join(resist) or 'Không'}",
-    ]
-    return "\n".join(lines)

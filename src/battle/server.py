@@ -7,8 +7,7 @@ from typing import List, Tuple
 from poke_env.battle.abstract_battle import AbstractBattle
 from poke_env.ps_client.server_configuration import ServerConfiguration, ShowdownServerConfiguration
 from poke_env.teambuilder import ConstantTeambuilder
-from src.persona import DEFAULT_PERSONA
-from src.pokedex_knowledge import _norm_id, best_move_summary, defensive_risk
+from src.pokedex_knowledge import best_move_summary, defensive_risk
 
 _OFFICIAL_SERVER_ALIASES = frozenset(
     {"official", "showdown", "play.pokemonshowdown.com", "https://play.pokemonshowdown.com"}
@@ -20,11 +19,10 @@ _CRITICAL_WINCON_STATUSES = frozenset(
 )
 
 def _resolve_showdown_username(username: str = "") -> str:
-    """Resolve valid Showdown player username (<=18 chars, no leading '_') defaulting to '<Persona>Bot'."""
-    default_nick = f"{DEFAULT_PERSONA.name}Bot"
+    """Resolve valid Showdown player username (<=18 chars, no leading '_') defaulting to 'AriaBot'."""
     clean = (username or "").strip().lstrip("_")
     if not clean:
-        clean = default_nick.lstrip("_") or "AriaBot"
+        clean = "AriaBot"
     return clean[:18]
 
 def _build_opponent_username() -> str:

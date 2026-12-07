@@ -9,7 +9,7 @@
 <body>
   <main class="broadcast-stage" id="broadcast-stage" data-mood="idle" data-status="PLAYING">
     <div class="broadcast-body">
-      <!-- Left (~80%): Pure Original Pokémon Showdown Viewport + Lower-Third Commentary -->
+      <!-- Full-stage Pokémon Showdown Viewport -->
       <section class="game-column" id="game-column">
         <div class="game-viewport" id="game-viewport">
           <iframe
@@ -24,27 +24,9 @@
             alt="Pokémon Battle Fallback"
           />
         </div>
-
-        <div class="speech-zone">
-          <div class="speech-bubble" id="speech-bubble">
-            <div class="speech-header">
-              <span class="speaker-tag" id="speaker-tag">ARIA</span>
-              <div class="speech-meta-right">
-                <div class="brainwave" id="brainwave" aria-hidden="true">
-                  <span></span><span></span><span></span><span></span><span></span>
-                </div>
-                <span class="action-pill" id="action-pill">READY</span>
-              </div>
-            </div>
-            <div class="speech-text" id="subtitle-text">
-              Live on air everyone! Let's jump into Showdown and see what our opponents bring today.
-            </div>
-            <div class="speech-sub-vi" id="subtitle-vi-text"></div>
-          </div>
-        </div>
       </section>
 
-      <!-- Right (~20%): Large Reactive Aria PNGTuber Column -->
+      <!-- Overlaid Reactive Aria PNGTuber Column -->
       <aside class="vtuber-column" id="vtuber-column">
         <div class="vtuber-status-card" id="vtuber-status-card">
           <span class="live-dot" aria-hidden="true"></span>

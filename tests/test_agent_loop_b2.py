@@ -18,7 +18,7 @@ from src.game import DummyBattleGame
 from src.llm import BaseLLMClient, LLMResult
 from src.battle.game import ShowdownGame
 from src.battle.orders import _build_label_map
-from src.tactical_engine import analyze_battle_tactics
+from src.tactics.analysis import analyze_battle_tactics
 from src.trace import AgentTraceLogger
 
 

@@ -15,7 +15,6 @@ from poke_env.player import (
 )
 from poke_env.player.battle_order import SingleBattleOrder
 from poke_env.ps_client.account_configuration import AccountConfiguration
-from poke_env.ps_client.server_configuration import ServerConfiguration
 from src.game import (
     _BODY_FONT_CANDIDATES,
     _FONT_CANDIDATES,

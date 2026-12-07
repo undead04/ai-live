@@ -1,40 +1,18 @@
 """Generic game-playing LLM agent with rolling memory and battle statistics."""
 
 from dataclasses import dataclass, field
-import json
 import re
-import threading
 from typing import Any, Dict, List, Literal, Optional, Tuple
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, model_validator
 
-from src.knowledge import BattleStatsStore
 from src.llm import BaseLLMClient, image_to_data_url, parse_json_loose
-from src.persona import (
-    BATTLE_SYSTEM_PROMPT,
-    COMMENTARY_SYSTEM_PROMPT,
-    DEFAULT_PERSONA,
-    build_system_prompt,
-    format_display_action,
-    sanitize_commentary_reason,
-)
-from src.prompt_renderer import RenderedPrompt, render_prompt
+from src.prompt_renderer import BATTLE_SYSTEM_PROMPT, RenderedPrompt, render_prompt
 
 DEFAULT_GAME_GOAL = (
     "Thắng càng nhiều trận đấu Pokémon càng tốt, học từ mỗi trận để chơi giỏi hơn."
 )
 
-DEFAULT_SYSTEM_PROMPT = build_system_prompt(DEFAULT_PERSONA)
-
-VALID_COMMENTARY_MOODS: Tuple[str, ...] = (
-    "idle",
-    "thinking",
-    "hype",
-    "panic",
-    "smug",
-    "salty",
-    "ko",
-)
 DECISION_MAX_TOKENS = 450
 SWITCH_LOOP_LENGTH = 4
 
@@ -172,16 +150,6 @@ class AgentDecision:
     prompt_tokens: Optional[int] = None
     prompt_tokens_estimate: int = 0
     llm_input_debug: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class CommentaryResult:
-    thought: str
-    mood: str = "thinking"
-    model: str = ""
-    raw: str = ""
-    used_fallback: bool = False
-    subtitle_vi: str = ""
 
 
 @dataclass
@@ -404,25 +372,19 @@ def _safe_fallback_action(
 
 
 class GameAgent:
-    """Decision-making agent connecting a BaseLLMClient, rolling memory, and battle stats."""
+    """Decision-making agent connecting a BaseLLMClient and rolling memory."""
 
     def __init__(
         self,
         llm: BaseLLMClient,
-        stats_store: Optional[BattleStatsStore] = None,
         game_goal: str = DEFAULT_GAME_GOAL,
         system_prompt: str = BATTLE_SYSTEM_PROMPT,
         topic: str = "battle",
-        commentary_system_prompt: str = COMMENTARY_SYSTEM_PROMPT,
     ) -> None:
         self.llm = llm
-        self.stats_store = stats_store
         self.system_prompt = system_prompt
-        self.commentary_system_prompt = commentary_system_prompt
         self.topic = topic
         self.memory = AgentMemory(grand_goal=game_goal)
-        self._commentary_turns: List[Dict[str, str]] = []
-        self._commentary_lock = threading.Lock()
 
     def start_episode(self, episode_id: str) -> None:
         """Reset short-term session memory for a new battle while preserving long-term stats."""
@@ -436,8 +398,6 @@ class GameAgent:
         self.memory.team_plan_updated_turn = 0
         self.memory.replan_pending = False
         self.memory.replan_reason = ""
-        with self._commentary_lock:
-            self._commentary_turns.clear()
 
     def _build_messages(
         self,
@@ -775,123 +735,3 @@ class GameAgent:
         decision.prompt_tokens_estimate = rendered.estimated_prompt_tokens
         decision.llm_input_debug = rendered.debug_payload
         return decision
-
-    def commentate(
-        self,
-        action: str,
-        reason: str = "",
-        turn_events: str = "",
-        battle_snapshot: str = "",
-        max_tokens: int = 220,
-        event_tag: str = "",
-    ) -> CommentaryResult:
-        """Generate natural English VTuber commentary, Vietnamese subtitle, and mood (Stream 2)."""
-        # Block-cache compaction: keep strictly append-only up to 10 turns, then rebase keeping last 2
-        with self._commentary_lock:
-            if len(self._commentary_turns) >= 10:
-                self._commentary_turns = self._commentary_turns[-2:]
-            turns_snapshot = list(self._commentary_turns)
-            ep_snapshot = self.memory.episode_id
-
-        messages: List[Dict[str, Any]] = [
-            {"role": "system", "content": self.commentary_system_prompt}
-        ]
-        for turn in turns_snapshot:
-            messages.append({"role": "user", "content": turn["user"]})
-            messages.append({"role": "assistant", "content": turn["assistant"]})
-
-        clean_action = format_display_action(action) or action
-        clean_reason = sanitize_commentary_reason(reason)
-        user_parts: List[str] = []
-        if battle_snapshot.strip():
-            user_parts.append(f"Tình hình sân đấu:\n{battle_snapshot.strip()}")
-        if turn_events.strip():
-            user_parts.append(f"Diễn biến mới nhất:\n{turn_events.strip()}")
-        user_parts.append(f"Nước đi vừa chọn: {clean_action}")
-        if clean_reason:
-            user_parts.append(f"Ngữ cảnh diễn biến: {clean_reason}")
-        if event_tag.strip():
-            user_parts.append(
-                f"Nhịp cảm xúc: {event_tag.strip()} (phản ứng tự nhiên như streamer, tuyệt đối không đọc chỉ số kỹ thuật)"
-            )
-        user_text = "\n\n".join(user_parts)
-        messages.append({"role": "user", "content": user_text})
-
-        model_name = getattr(self.llm, "model_id", "")
-        raw_text = ""
-        fb_idx = len(turns_snapshot) % len(DEFAULT_PERSONA.mock_thoughts)
-        fallback_line = DEFAULT_PERSONA.mock_thoughts[fb_idx]
-        fallback_vi = (
-            DEFAULT_PERSONA.mock_thoughts_vi[fb_idx]
-            if fb_idx < len(DEFAULT_PERSONA.mock_thoughts_vi)
-            else fallback_line
-        )
-        try:
-            result = self.llm.chat(
-                messages,
-                json_mode=True,
-                enable_thinking=False,
-                max_tokens=max_tokens,
-                tier="fast",
-            )
-            raw_text = result.text
-            model_name = result.model or model_name
-            data = parse_json_loose(raw_text)
-            thought = re.sub(r"[\u4e00-\u9fff]+", "", str(data.get("thought") or "")).strip()
-            subtitle_vi = re.sub(r"[\u4e00-\u9fff]+", "", str(data.get("subtitle_vi") or "")).strip()
-            if not subtitle_vi and thought in DEFAULT_PERSONA.mock_thoughts:
-                m_idx = DEFAULT_PERSONA.mock_thoughts.index(thought)
-                if m_idx < len(DEFAULT_PERSONA.mock_thoughts_vi):
-                    subtitle_vi = DEFAULT_PERSONA.mock_thoughts_vi[m_idx]
-            mood = str(data.get("mood") or "").strip().lower()
-            if mood not in VALID_COMMENTARY_MOODS:
-                mood = "thinking"
-            if len(thought) >= 5:
-                assistant_payload: Dict[str, str] = {"thought": thought, "mood": mood}
-                if subtitle_vi:
-                    assistant_payload["subtitle_vi"] = subtitle_vi
-                assistant_json = json.dumps(assistant_payload, ensure_ascii=False)
-                with self._commentary_lock:
-                    if self.memory.episode_id == ep_snapshot:
-                        self._commentary_turns.append({"user": user_text, "assistant": assistant_json})
-                return CommentaryResult(
-                    thought=thought,
-                    mood=mood,
-                    model=model_name,
-                    raw=raw_text,
-                    used_fallback=False,
-                    subtitle_vi=subtitle_vi,
-                )
-            return CommentaryResult(
-                thought=fallback_line,
-                mood=mood,
-                model=model_name,
-                raw=raw_text,
-                used_fallback=True,
-                subtitle_vi=fallback_vi,
-            )
-        except Exception:
-            return CommentaryResult(
-                thought=fallback_line,
-                mood="thinking",
-                model=model_name,
-                raw=raw_text,
-                used_fallback=True,
-                subtitle_vi=fallback_vi,
-            )
-
-    def learn_from_result(
-        self,
-        summary: str,
-        won: bool,
-        battle_log: str = "",
-    ) -> None:
-        """Record completed match outcome into BattleStatsStore."""
-        _ = battle_log
-        if self.stats_store is not None:
-            self.stats_store.record_battle(
-                topic=self.topic,
-                won=won,
-                summary=summary,
-                step=self.memory.step_count,
-            )

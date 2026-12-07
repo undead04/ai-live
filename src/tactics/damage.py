@@ -1,6 +1,5 @@
 """Damage, speed, and guaranteed-no-op mechanics calculations."""
 
-from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, List, Optional, Tuple
 from poke_env.battle.abstract_battle import AbstractBattle
@@ -16,41 +15,28 @@ from poke_env.battle.weather import Weather
 from poke_env.data import GenData
 from src.battle_scouting import randbats_info
 from src.pokedex_knowledge import (
-    ABILITY_TYPE_IMMUNITIES,
-    ABILITY_TYPE_RESISTANCES,
     ITEM_SPEED_MULT,
     ITEM_TYPE_IMMUNITIES,
     MOLD_BREAKER_ABILITIES,
     _norm_id,
-    defensive_risk,
     effective_move_multiplier,
     known_item,
-    safe_move_flags,
     safe_move_priority,
 )
 
 from src.tactics.constants import (
-    _TYPE_BOOST_ITEMS,
-    _SETUP_MOVES,
-    _HEAL_MOVES,
     _HAZARD_BY_SC,
     _SCREEN_SCS,
-    _SUN_WEATHERS,
-    _RAIN_WEATHERS,
     _FIXED_LEVEL_MOVES,
     _POWDER_MOVES,
     _STATUS_MOVE_FALLBACK,
-    _CHOICE_ITEMS,
-    _OFFENSE_ITEMS,
-    _REMOVAL_MOVES,
-    _HAZARD_MOVES,
-    _ANTI_SETUP_STATUS,
-    _ANTI_SETUP_DAMAGE,
-    _PIVOT_MOVES,
-    _PROTECT_MOVES,
-    _STALL_PASSIVE_MOVES,
+    _HEAL_MOVES,
 )
-from src.tactics.models import DamageEstimate, ActionCandidate, ScoredAction, TacticalReport
+from src.tactics.models import DamageEstimate
+from src.tactics.smogon_calc import (
+    calculate_smogon_damage_detail,
+    calculate_smogon_stats,
+)
 
 def resolve_z_move_power(move: Move) -> int:
     """Return Z-Move base power from poke_env metadata or standard Gen 7 BP table."""
@@ -131,6 +117,9 @@ def _estimate_stat(
     stats = getattr(mon, "stats", None) or {}
     if is_own and not base_override and stats.get(stat_name) is not None:
         return float(stats[stat_name])
+    smogon_stats = calculate_smogon_stats(mon, own_side=is_own, base_override=base_override)
+    if smogon_stats is not None and stat_name in smogon_stats[1]:
+        return float(smogon_stats[1][stat_name])
     bs = base_override if base_override else (getattr(mon, "base_stats", None) or {})
     base = int(bs.get(stat_name) or 80)
     level = int(getattr(mon, "level", None) or 80)
@@ -150,13 +139,27 @@ def _effective_speed(
     battle: Optional[AbstractBattle] = None,
     own_side: Optional[bool] = None,
 ) -> float:
+    side_flag = is_own if own_side is None else own_side
+    smogon_stats = calculate_smogon_stats(
+        mon,
+        battle=battle,
+        own_side=side_flag,
+        base_override=base_override,
+    )
+    if smogon_stats is not None:
+        stats, raw_stats = smogon_stats
+        eff_spe = float(stats["spe"])
+        own_raw = (getattr(mon, "stats", None) or {}).get("spe") if (is_own and not base_override) else None
+        if own_raw is not None and raw_stats.get("spe"):
+            eff_spe *= float(own_raw) / max(1.0, float(raw_stats["spe"]))
+        return eff_spe
+
     spd = _estimate_stat(mon, "spe", is_own=is_own, base_override=base_override)
     spd *= _stage_mult(int((getattr(mon, "boosts", None) or {}).get("spe") or 0))
     if getattr(mon, "status", None) == Status.PAR:
         spd *= 0.5
     spd *= ITEM_SPEED_MULT.get(known_item(mon), 1.0)
     if battle is not None:
-        side_flag = is_own if own_side is None else own_side
         scs = (
             (getattr(battle, "side_conditions", None) or {})
             if side_flag
@@ -203,6 +206,117 @@ def _ko_label(min_pct: float, max_pct: float, target_hp_pct: float) -> str:
         return "3HKO"
     return "SÁT THƯƠNG THẤP"
 
+def _is_grounded_mon(
+    mon: Pokemon,
+    battle: Optional[AbstractBattle] = None,
+    *,
+    tera_type: Any = None,
+) -> bool:
+    """Return True if mon is grounded (affected by Terrain / Grassy EQ halving)."""
+    fields = set(getattr(battle, "fields", None) or ()) if battle is not None else set()
+    if Field.GRAVITY in fields:
+        return True
+    if known_item(mon) == "ironball":
+        return True
+    if known_item(mon) == "airballoon":
+        return False
+    if _norm_id(getattr(mon, "ability", None)) == "levitate":
+        return False
+    if tera_type is not None:
+        return getattr(tera_type, "name", "").upper() != "FLYING"
+    mon_types = {t.name.upper() for t in (getattr(mon, "types", None) or ()) if t is not None}
+    return "FLYING" not in mon_types
+
+
+def estimate_end_of_turn_chip_pct(
+    mon: Pokemon,
+    battle: Optional[AbstractBattle] = None,
+) -> float:
+    """Estimate net % HP lost (>0) or healed (<0) at end of turn from status/weather/effects/item."""
+    ab = _norm_id(getattr(mon, "ability", None))
+    if ab == "magicguard":
+        return 0.0
+    chip = 0.0
+    st = getattr(mon, "status", None)
+    if st == Status.BRN:
+        chip += 3.125 if ab == "heatproof" else 6.25
+    elif st == Status.PSN:
+        chip += -12.5 if ab == "poisonheal" else 12.5
+    elif st == Status.TOX:
+        chip += -12.5 if ab == "poisonheal" else 12.5
+
+    weathers = set(getattr(battle, "weather", None) or ()) if battle is not None else set()
+    item = known_item(mon)
+    mon_types = {t.name.upper() for t in (getattr(mon, "types", None) or ()) if t is not None}
+    if Weather.SANDSTORM in weathers:
+        if not (mon_types & {"ROCK", "GROUND", "STEEL"}) and ab not in (
+            "overcoat", "sandveil", "sandrush", "sandforce"
+        ) and item != "safetygoggles":
+            chip += 6.25
+
+    effects = getattr(mon, "effects", None) or {}
+    if Effect.LEECH_SEED in effects:
+        chip += 12.5
+    salt_cure_eff = getattr(Effect, "SALT_CURE", None)
+    if salt_cure_eff is not None and salt_cure_eff in effects:
+        chip += 25.0 if (mon_types & {"WATER", "STEEL"}) else 12.5
+
+    if item == "leftovers":
+        chip -= 6.25
+    elif item == "blacksludge":
+        chip += -6.25 if "POISON" in mon_types else 12.5
+    return chip
+
+
+def _finalize_damage_estimate(
+    min_pct: float,
+    max_pct: float,
+    mult: float,
+    note: str,
+    *,
+    opp_hp_pct: float,
+    hits: float,
+    is_phys: bool,
+    atk_ab: str,
+    def_ab: str,
+    def_item: str,
+    defender: Pokemon,
+    ko_n: Optional[int] = None,
+    ko_chance: Optional[float] = None,
+) -> DamageEstimate:
+    """Apply full-HP OHKO guards (Sash/Sturdy/Disguise/Ice Face) and label KO tier."""
+    if ko_n is not None and ko_chance is not None:
+        if ko_n == 1:
+            ko_tag = (
+                "CHẮC CHẮN OHKO"
+                if ko_chance >= 0.999
+                else f"CÓ THỂ OHKO ({int(round(ko_chance * 100))}%)"
+            )
+        elif ko_n == 2:
+            ko_tag = "2HKO" if ko_chance >= 0.999 else "2HKO (roll)"
+        elif ko_n == 3:
+            ko_tag = "3HKO"
+        else:
+            ko_tag = "SÁT THƯƠNG THẤP"
+    else:
+        ko_tag = _ko_label(min_pct, max_pct, opp_hp_pct)
+
+    if hits == 1.0 and opp_hp_pct >= 99.0:
+        def_species = _norm_id(getattr(defender, "species", ""))
+        ignores_def_ab = atk_ab in MOLD_BREAKER_ABILITIES
+        if def_ab == "disguise" and not ignores_def_ab and "busted" not in def_species:
+            return DamageEstimate(0.0, 12.5, mult, "VỠ DISGUISE (~12%)", False, note)
+        if def_ab == "iceface" and is_phys and not ignores_def_ab and "noice" not in def_species:
+            return DamageEstimate(0.0, 0.0, mult, "VỠ ICE FACE (0%)", False, note)
+        if max_pct >= 99.0 and (
+            def_item == "focussash" or (def_ab == "sturdy" and not ignores_def_ab)
+        ):
+            min_pct = min(min_pct, 99.0)
+            max_pct = min(max_pct, 99.0)
+            ko_tag = "TRỤ 1 HP (Sash/Sturdy)"
+    return DamageEstimate(min_pct, max_pct, mult, ko_tag, False, note)
+
+
 def estimate_damage_pct(
     move: Move,
     attacker: Pokemon,
@@ -244,6 +358,15 @@ def estimate_damage_pct(
     if move.category == MoveCategory.STATUS:
         return DamageEstimate(0.0, 0.0, mult, "TRẠNG THÁI", False, note)
 
+    weathers = set(getattr(battle, "weather", None) or ()) if battle is not None else set()
+    fields = set(getattr(battle, "fields", None) or ()) if battle is not None else set()
+    tera_type = getattr(attacker, "tera_type", None) if terastallize else None
+    atk_grounded = _is_grounded_mon(attacker, battle, tera_type=tera_type)
+    def_grounded = _is_grounded_mon(defender, battle)
+
+    if Field.PSYCHIC_TERRAIN in fields and def_grounded and safe_move_priority(move) > 0:
+        return DamageEstimate(0.0, 0.0, 0.0, "VÔ HIỆU", True, "MIỄN NHIỄM (Psychic Terrain chặn chiêu ưu tiên)")
+
     level = int(getattr(attacker, "level", None) or 80)
     def_max_hp = max(1.0, _estimate_stat(defender, "hp", is_own=not attacker_is_own))
     opp_hp_pct = _hp_pct(defender)
@@ -252,30 +375,47 @@ def estimate_damage_pct(
         pct = 100.0 * level / def_max_hp
         return DamageEstimate(pct, pct, mult, _ko_label(pct, pct, opp_hp_pct), False, note)
 
+    move_id = _norm_id(getattr(move, "id", ""))
+    atk_item = known_item(attacker)
+    def_item = known_item(defender)
+    is_phys = move.category == MoveCategory.PHYSICAL
+    hits = 1.0 if z_move else _expected_hits(move, atk_ab)
+
+    smogon_detail = calculate_smogon_damage_detail(
+        move,
+        attacker,
+        defender,
+        battle=battle,
+        species_override=str(mega_prof["species"]) if mega_prof else "",
+        ability_override=atk_ab if mega_prof else "",
+        z_move=z_move,
+        terastallize=terastallize,
+        attacker_is_own=attacker_is_own,
+    )
+    if smogon_detail is not None:
+        return _finalize_damage_estimate(
+            float(smogon_detail["min_pct"]),
+            float(smogon_detail["max_pct"]),
+            mult,
+            note,
+            opp_hp_pct=opp_hp_pct,
+            hits=1.0 if z_move else float(smogon_detail.get("hits") or hits),
+            is_phys=is_phys,
+            atk_ab=atk_ab,
+            def_ab=def_ab,
+            def_item=def_item,
+            defender=defender,
+            ko_n=smogon_detail.get("ko_n"),
+            ko_chance=smogon_detail.get("ko_chance"),
+        )
+
+    # Minimal offline fallback when @smogon/calc Node worker is unavailable/disabled
     bp = resolve_z_move_power(move) if z_move else int(getattr(move, "base_power", 0) or 0)
     if bp <= 0:
-        bp = 60  # Dynamic-BP moves (e.g. Low Kick, Gyro Ball, Electro Ball) conservative baseline
+        bp = 60
 
-    flags = safe_move_flags(move)
-    mtype_name = move.type.name.upper() if move.type else ""
-
-    # Ability base-power modifiers (Z-Moves ignore Technician)
-    if not z_move and atk_ab == "technician" and bp <= 60:
-        bp = int(round(bp * 1.5))
-    if atk_ab == "toughclaws" and "contact" in flags:
-        bp = int(round(bp * 1.3))
-    if atk_ab == "sharpness" and "slicing" in flags:
-        bp = int(round(bp * 1.5))
-    if atk_ab == "sheerforce" and getattr(move, "secondary", None):
-        bp = int(round(bp * 1.3))
-
-    # Determine offensive & defensive stat channels
-    is_phys = move.category == MoveCategory.PHYSICAL
     atk_stat_key = "def" if move.id == "bodypress" else ("atk" if is_phys else "spa")
-    if move.id in ("psyshock", "psystrike", "secretsword"):
-        def_stat_key = "def"
-    else:
-        def_stat_key = "def" if is_phys else "spd"
+    def_stat_key = "def" if (is_phys or move.id in ("psyshock", "psystrike", "secretsword")) else "spd"
 
     atk_val = _estimate_stat(attacker, atk_stat_key, is_own=attacker_is_own, base_override=base_override)
     def_val = _estimate_stat(defender, def_stat_key, is_own=not attacker_is_own)
@@ -287,77 +427,55 @@ def estimate_damage_pct(
     if atk_ab != "unaware":
         def_val *= _stage_mult(int(def_boosts.get(def_stat_key) or 0))
 
-    atk_item = known_item(attacker)
-    def_item = known_item(defender)
-
-    if is_phys:
-        if atk_ab in ("hugepower", "purepower"):
-            atk_val *= 2.0
-        if atk_item == "choiceband":
-            atk_val *= 1.5
-        if getattr(attacker, "status", None) == Status.BRN and atk_ab != "guts" and move.id != "facade":
-            atk_val *= 0.5
-        if atk_ab == "guts" and getattr(attacker, "status", None) is not None:
-            atk_val *= 1.5
-    else:
-        if atk_item == "choicespecs":
-            atk_val *= 1.5
-
-    if def_stat_key == "spd" and def_item == "assaultvest":
-        def_val *= 1.5
-    if def_item == "eviolite":
-        def_val *= 1.5
-
-    hits = 1.0 if z_move else _expected_hits(move, atk_ab)
     base_dmg = (((2.0 * level / 5.0 + 2.0) * bp * (atk_val / max(1.0, def_val))) / 50.0) + 2.0
     base_dmg *= hits
 
-    # STAB calculation (including Terastallization)
-    stab = 1.0
-    tera_type = getattr(attacker, "tera_type", None) if terastallize else None
     in_orig = move.type is not None and move.type in atk_types
     if terastallize and tera_type is not None and move.type == tera_type:
         stab = 2.0 if in_orig else 1.5
     elif in_orig:
-        stab = 2.0 if atk_ab == "adaptability" else 1.5
-    base_dmg *= stab
-
-    # Weather modifiers
-    weathers = set(getattr(battle, "weather", None) or ()) if battle is not None else set()
-    if weathers & _SUN_WEATHERS:
-        if mtype_name == "FIRE":
-            base_dmg *= 1.5
-        elif mtype_name == "WATER":
-            base_dmg *= 0.5
-    elif weathers & _RAIN_WEATHERS:
-        if mtype_name == "WATER":
-            base_dmg *= 1.5
-        elif mtype_name == "FIRE":
-            base_dmg *= 0.5
-
-    base_dmg *= mult
-
-    # Item & Ability final damage modifiers
-    if atk_item == "lifeorb":
-        base_dmg *= 1.3
-    elif atk_item == "expertbelt" and mult >= 2.0:
-        base_dmg *= 1.2
-    elif _TYPE_BOOST_ITEMS.get(atk_item) == mtype_name:
-        base_dmg *= 1.2
-
-    if atk_ab == "waterbubble" and mtype_name == "FIRE":
-        base_dmg *= 0.5
-    elif atk_ab == "waterbubble" and mtype_name == "WATER":
-        base_dmg *= 2.0
-
-    if atk_ab not in MOLD_BREAKER_ABILITIES:
-        if def_ab in ("multiscale", "shadowshield") and opp_hp_pct >= 99.0:
-            base_dmg *= 0.5
+        stab = 1.5
+    else:
+        stab = 1.0
+    base_dmg *= stab * mult
 
     max_pct = max(0.0, 100.0 * base_dmg / def_max_hp)
     min_pct = max_pct * 0.85
-    ko_tag = _ko_label(min_pct, max_pct, opp_hp_pct)
-    return DamageEstimate(min_pct, max_pct, mult, ko_tag, False, note)
+    return _finalize_damage_estimate(
+        min_pct,
+        max_pct,
+        mult,
+        note,
+        opp_hp_pct=opp_hp_pct,
+        hits=hits,
+        is_phys=is_phys,
+        atk_ab=atk_ab,
+        def_ab=def_ab,
+        def_item=def_item,
+        defender=defender,
+    )
+
+_STAB_MOVE_BY_TYPE: Dict[str, Tuple[str, str]] = {
+    "NORMAL": ("bodyslam", "hypervoice"),
+    "FIRE": ("blazekick", "flamethrower"),
+    "WATER": ("liquidation", "surf"),
+    "GRASS": ("seedbomb", "energyball"),
+    "ELECTRIC": ("thunderpunch", "thunderbolt"),
+    "ICE": ("iciclecrash", "icebeam"),
+    "FIGHTING": ("sacredsword", "aurasphere"),
+    "POISON": ("poisonjab", "sludgebomb"),
+    "GROUND": ("drillrun", "earthpower"),
+    "FLYING": ("drillpeck", "airslash"),
+    "PSYCHIC": ("zenheadbutt", "psychic"),
+    "BUG": ("xscissor", "bugbuzz"),
+    "ROCK": ("rockslide", "powergem"),
+    "GHOST": ("shadowclaw", "shadowball"),
+    "DRAGON": ("dragonclaw", "dragonpulse"),
+    "DARK": ("crunch", "darkpulse"),
+    "STEEL": ("ironhead", "flashcannon"),
+    "FAIRY": ("playrough", "dazzlinggleam"),
+}
+
 
 def estimate_opponent_threat(
     defender: Pokemon,
@@ -383,85 +501,26 @@ def estimate_opponent_threat(
         if est.max_pct > worst_max:
             worst_min, worst_max = est.min_pct, est.max_pct
 
-    # If opponent hasn't revealed >=2 damaging moves, check representative 85-BP STAB + common randbats coverage
+    # If opponent hasn't revealed >=2 damaging moves, check representative ~85-BP STAB via @smogon/calc + randbats coverage
     if len(revealed_damaging) < 2:
         bs = getattr(attacker, "base_stats", None) or {}
         use_phys = int(bs.get("atk") or 80) >= int(bs.get("spa") or 80)
-        atk_ab = _norm_id(getattr(attacker, "ability", None))
-        def_ab = _norm_id(getattr(defender, "ability", None))
-        atk_item = known_item(attacker)
-        def_item = known_item(defender)
-        is_grounded = def_item in ("ironball",)
-        ignores = atk_ab in MOLD_BREAKER_ABILITIES
-        level = int(getattr(attacker, "level", None) or 80)
-        atk_key = "atk" if use_phys else "spa"
-        def_key = "def" if use_phys else "spd"
-        atk_stat = _estimate_stat(attacker, atk_key, is_own=not defender_is_own)
-        def_stat = _estimate_stat(defender, def_key, is_own=defender_is_own)
-        def_hp = max(1.0, _estimate_stat(defender, "hp", is_own=defender_is_own))
-
-        atk_boosts = getattr(attacker, "boosts", None) or {}
-        def_boosts = getattr(defender, "boosts", None) or {}
-        if def_ab != "unaware":
-            atk_stat *= _stage_mult(int(atk_boosts.get(atk_key) or 0))
-        if atk_ab != "unaware":
-            def_stat *= _stage_mult(int(def_boosts.get(def_key) or 0))
-
-        if use_phys:
-            if atk_ab in ("hugepower", "purepower"):
-                atk_stat *= 2.0
-            if atk_item == "choiceband":
-                atk_stat *= 1.5
-            if getattr(attacker, "status", None) == Status.BRN and atk_ab != "guts":
-                atk_stat *= 0.5
-            if atk_ab == "guts" and getattr(attacker, "status", None) is not None:
-                atk_stat *= 1.5
-        else:
-            if atk_item == "choicespecs":
-                atk_stat *= 1.5
-
-        if def_key == "spd" and def_item == "assaultvest":
-            def_stat *= 1.5
-        if def_item == "eviolite":
-            def_stat *= 1.5
-
-        weathers = set(getattr(battle, "weather", None) or ()) if battle is not None else set()
-
         for pt in getattr(attacker, "types", None) or []:
             if pt is None:
                 continue
-            m = float(defender.damage_multiplier(pt))
-            tname = pt.name.upper()
-            if m > 0.0:
-                if not (is_grounded and tname == "GROUND") and ITEM_TYPE_IMMUNITIES.get(def_item) == tname:
-                    m = 0.0
-                elif not ignores and def_ab:
-                    if ABILITY_TYPE_IMMUNITIES.get(def_ab) == tname and not (
-                        is_grounded and tname == "GROUND"
-                    ):
-                        m = 0.0
-                    elif tname in ABILITY_TYPE_RESISTANCES.get(def_ab, {}):
-                        m *= ABILITY_TYPE_RESISTANCES[def_ab][tname]
-            if m <= 0.0:
+            pair = _STAB_MOVE_BY_TYPE.get(pt.name.upper())
+            if not pair:
                 continue
-            dmg = ((((2.0 * level / 5.0 + 2.0) * 85.0 * (atk_stat / max(1.0, def_stat))) / 50.0) + 2.0)
-            dmg *= 1.5 * m
-            if weathers & _SUN_WEATHERS:
-                if tname == "FIRE":
-                    dmg *= 1.5
-                elif tname == "WATER":
-                    dmg *= 0.5
-            elif weathers & _RAIN_WEATHERS:
-                if tname == "WATER":
-                    dmg *= 1.5
-                elif tname == "FIRE":
-                    dmg *= 0.5
-            if atk_item == "lifeorb":
-                dmg *= 1.3
-            mx = 100.0 * dmg / def_hp
-            mn = mx * 0.85
-            if mx > worst_max:
-                worst_min, worst_max = mn, mx
+            rep_id = pair[0] if use_phys else pair[1]
+            stab_est = estimate_damage_pct(
+                Move(rep_id, gen=9),
+                attacker,
+                defender,
+                battle=battle,
+                attacker_is_own=not defender_is_own,
+            )
+            if stab_est.max_pct > worst_max:
+                worst_min, worst_max = stab_est.min_pct, stab_est.max_pct
 
         revealed_ids = {_norm_id(k) for k in (getattr(attacker, "moves", None) or {}).keys()}
         rb = randbats_info(getattr(attacker, "species", ""))

@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.prompt_renderer import MESSAGE_OVERHEAD_TOKENS, render_prompt
+from src.prompt_renderer import BATTLE_SYSTEM_PROMPT, MESSAGE_OVERHEAD_TOKENS, PROMPT_TOKEN_BUDGET, render_prompt
 from src.agent import GameAgent
 from src.llm import BaseLLMClient, LLMResult
 from src.trace import AgentTraceLogger
@@ -109,7 +109,7 @@ def test_prompt_has_ordered_nonduplicated_sections_and_stable_action_ids() -> No
     assert rendered.debug_payload["action_id_map"] == rendered.action_id_map
     assert rendered.debug_payload["prompt_messages"][1]["content"] == rendered.user_prompt
     assert rendered.debug_payload["prompt_messages"][0]["content"] == "Static system prompt"
-    assert rendered.estimated_prompt_tokens <= 1400
+    assert rendered.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET
     assert rendered.estimated_prompt_tokens == (
         rendered.system_prompt_tokens
         + rendered.user_prompt_tokens
@@ -130,7 +130,7 @@ def test_prompt_budget_trims_optional_sections_but_preserves_actions() -> None:
         legal,
         system_prompt="Static system prompt " * 80,
     )
-    assert rendered.estimated_prompt_tokens <= 1400
+    assert rendered.estimated_prompt_tokens <= PROMPT_TOKEN_BUDGET
     for action_id, action in rendered.action_id_map.items():
         assert action_id in rendered.user_prompt
         assert action in rendered.user_prompt
@@ -138,6 +138,33 @@ def test_prompt_budget_trims_optional_sections_but_preserves_actions() -> None:
     assert "# STATE" in rendered.user_prompt
     assert len(rendered.debug_payload["observation_text"]) > len(rendered.user_prompt)
     print("[OK] test_prompt_budget_trims_optional_sections_but_preserves_actions")
+
+
+def test_prompt_budget_drops_action_details_before_dropping_legal_actions() -> None:
+    legal = [f"move:move{i}" for i in range(1, 9)] + [
+        f"switch:reserve{i}" for i in range(1, 6)
+    ]
+    candidates = [
+        {
+            "label": action,
+            "score": rank,
+            "summary": f"{action}: " + ("tactical evaluation and damage tradeoff " * 12),
+        }
+        for rank, action in enumerate(legal)
+    ]
+    rendered = render_prompt(
+        "Battle state",
+        legal,
+        system_prompt=BATTLE_SYSTEM_PROMPT,
+        debug_payload={"action_candidates": candidates},
+        max_tokens=1400,
+    )
+
+    assert rendered.estimated_prompt_tokens <= 1400
+    for action_id, action in rendered.action_id_map.items():
+        assert f"- {action_id} | {action}" in rendered.user_prompt
+    assert "tactical evaluation and damage tradeoff" not in rendered.user_prompt
+    print("[OK] test_prompt_budget_drops_action_details_before_dropping_legal_actions")
 
 
 def test_prompt_budget_fails_explicitly_when_legal_action_cannot_fit() -> None:
@@ -148,7 +175,7 @@ def test_prompt_budget_fails_explicitly_when_legal_action_cannot_fit() -> None:
             max_tokens=50,
         )
     except ValueError as exc:
-        assert "exceed the 50-token budget" in str(exc)
+        assert "exceeds the 50-token budget" in str(exc)
     else:
         raise AssertionError("Oversized required action unexpectedly passed the prompt budget.")
     print("[OK] test_prompt_budget_fails_explicitly_when_legal_action_cannot_fit")
@@ -207,5 +234,6 @@ def test_agent_resolves_action_id_and_trace_records_vllm_usage_and_debug() -> No
 if __name__ == "__main__":
     test_prompt_has_ordered_nonduplicated_sections_and_stable_action_ids()
     test_prompt_budget_trims_optional_sections_but_preserves_actions()
+    test_prompt_budget_drops_action_details_before_dropping_legal_actions()
     test_prompt_budget_fails_explicitly_when_legal_action_cannot_fit()
     test_agent_resolves_action_id_and_trace_records_vllm_usage_and_debug()

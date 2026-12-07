@@ -9,6 +9,12 @@ from poke_env.player.battle_order import BattleOrder
 from src.battle.orders import _build_label_map
 from src.battle.protocol import _extract_fatal_server_error, _extract_updatesearch_games, _is_unexpected_opponent_init
 
+
+class _NoOpBattleOrder:
+    """Returned when a battle finishes before a move is sent, so poke-env sends nothing."""
+
+    message = ""
+
 class _LLMBridgePlayer(Player):
     """Internal poke-env Player bridging async choose_move requests to ShowdownGame."""
 
@@ -95,6 +101,9 @@ class _LLMBridgePlayer(Player):
         await super()._handle_battle_message(split_messages)
 
     async def choose_move(self, battle: AbstractBattle) -> BattleOrder:
+        if getattr(battle, "finished", False):
+            return _NoOpBattleOrder()  # type: ignore[return-value]
+
         label_map = _build_label_map(battle.valid_orders)
         if not label_map:
             return self.choose_default_move()
@@ -107,6 +116,8 @@ class _LLMBridgePlayer(Player):
                 chosen_label = await asyncio.wait_for(fut, timeout=timeout_sec)
             except asyncio.TimeoutError:
                 fallback_label = self._game._expire_pending_request(token)
+                if getattr(battle, "finished", False):
+                    return _NoOpBattleOrder()  # type: ignore[return-value]
                 chosen_label = fallback_label or next(iter(label_map))
                 print(
                     f"[ShowdownGame] Quá thời gian lượt ({timeout_sec:.0f}s), chọn nhanh: {chosen_label}",
@@ -114,6 +125,8 @@ class _LLMBridgePlayer(Player):
                 )
         else:
             chosen_label = await fut
+        if chosen_label == "__battle_finished__" or getattr(battle, "finished", False):
+            return _NoOpBattleOrder()  # type: ignore[return-value]
         return label_map.get(chosen_label) or self.choose_default_move()
 
     def _battle_finished_callback(self, battle: AbstractBattle) -> None:

@@ -590,6 +590,87 @@ def test_web_capture_and_async_commentary_safety() -> None:
     print("[OK] test_web_capture_and_async_commentary_safety")
 
 
+def test_battle_finished_cancels_pending_choose_move() -> None:
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from src.battle.game import ShowdownGame
+    from src.battle.player import _LLMBridgePlayer
+
+    sg = object.__new__(ShowdownGame)
+    sg._cond = threading.Condition(threading.RLock())
+    sg._pending = None
+    sg._pending_token = 1
+    sg._pending_fallback_action = ""
+    sg._timed_out_tokens = set()
+    sg._my_fainted = set()
+    sg._opp_snap = {}
+    sg._replay_log_cursor = 0
+    sg._last_events = []
+    sg._battle_log = []
+    sg._finished_result = None
+    sg._current_battle = None
+    sg._completed_battles = 0
+    sg.post_battle_delay_sec = 0.0
+    sg.ladder_cooldown_sec = 0.0
+    sg._next_battle_after = 0.0
+    sg._state_version = 0
+    sg.turn_timeout_sec = 5.0
+    sg._append_battle_log_unlocked = lambda turn, msg: None
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        pending_fut = loop.create_future()
+        battle = SimpleNamespace(
+            battle_tag="battle-gen9randombattle-777",
+            won=True,
+            opponent_username="Opp",
+            team={},
+            opponent_team={},
+            turn=3,
+            finished=True,
+            valid_orders=[SimpleNamespace(message="/choose move tackle")],
+        )
+        sg._pending = (battle, {"move:tackle": SimpleNamespace(message="/choose move tackle")}, pending_fut, 1)
+        sg._on_battle_finished(battle)
+        assert sg._pending is None
+        res = await pending_fut
+        assert res == "__battle_finished__"
+
+        # Also verify _LLMBridgePlayer.choose_move returns empty message when battle finishes mid-wait
+        bridge = object.__new__(_LLMBridgePlayer)
+        bridge._game = sg
+
+        def _publish(b, lmap, f):
+            sg._pending = (b, lmap, f, 2)
+            sg._on_battle_finished(b)
+            return 2
+
+        sg._publish_request = _publish
+        mid_battle = SimpleNamespace(
+            battle_tag="battle-gen9randombattle-778",
+            won=False,
+            opponent_username="Opp",
+            team={},
+            opponent_team={},
+            turn=4,
+            finished=False,
+            valid_orders=[],
+        )
+        from poke_env.battle.move import Move
+        from poke_env.player.battle_order import SingleBattleOrder
+        mid_battle.valid_orders = [SingleBattleOrder(Move("tackle", gen=9))]
+        order = await bridge.choose_move(mid_battle)
+        assert order.message == ""
+
+        # Immediate return when already finished
+        finished_order = await bridge.choose_move(battle)
+        assert finished_order.message == ""
+
+    asyncio.run(_run())
+    print("[OK] test_battle_finished_cancels_pending_choose_move")
+
+
 if __name__ == "__main__":
     test_parse_json_loose()
     test_agent_and_dummy_battle_loop()
@@ -605,4 +686,5 @@ if __name__ == "__main__":
     test_agent_parser_reflection_kb_and_forced_switch()
     test_split_prompts_kv_cache_and_commentary()
     test_web_capture_and_async_commentary_safety()
+    test_battle_finished_cancels_pending_choose_move()
     print("ALL CORE TESTS PASSED!")

@@ -14,6 +14,7 @@ app = FastAPI(title="AI Live - Colab Vision-LLM Server")
 _client: Union[TransformersQwenClient, VLLMOpenAIClient, None] = None
 _load_error: str | None = None
 _loading = True
+USE_JSON_SCHEMA = os.getenv("COLAB_USE_JSON_SCHEMA", "0").strip().lower() in ("1", "true", "yes")
 
 
 class ChatRequest(BaseModel):
@@ -44,7 +45,7 @@ def _load_model_bg() -> None:
                 model_id=model_id,
                 smart_base_url=vllm_smart_url,
                 smart_model_id=smart_model_id,
-                timeout=float(os.getenv("VLLM_TIMEOUT_SEC", "18.0")),
+                timeout=float(os.getenv("VLLM_TIMEOUT_SEC", "22.0")),
             )
             print(f"[ColabServer] vLLM router ready! backend={_client.attn_impl}", flush=True)
         else:
@@ -98,13 +99,15 @@ def chat(req: ChatRequest) -> dict:
 
     t0 = time.perf_counter()
     try:
+        use_json_schema = os.getenv("COLAB_USE_JSON_SCHEMA", "").strip().lower()
+        schema_enabled = (use_json_schema in ("1", "true", "yes")) if use_json_schema else USE_JSON_SCHEMA
         res = _client.chat(
             req.messages,
             json_mode=req.json_mode,
             enable_thinking=req.enable_thinking,
             max_tokens=req.max_tokens,
             tier=req.tier,
-            output_schema=req.output_schema,
+            output_schema=req.output_schema if schema_enabled else None,
         )
         ms = int((time.perf_counter() - t0) * 1000)
         print(

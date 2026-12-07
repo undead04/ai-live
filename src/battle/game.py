@@ -338,6 +338,22 @@ class ShowdownGame(BattleObservationMixin, BattleSessionLifecycleMixin, BaseGame
 
     def _on_battle_finished(self, battle: AbstractBattle) -> None:
         with self._cond:
+            if self._pending is not None:
+                pending_battle, _, pending_fut, _ = _unpack_pending(self._pending)
+                if (
+                    getattr(pending_battle, "battle_tag", None) == getattr(battle, "battle_tag", None)
+                    or getattr(pending_battle, "finished", False)
+                ):
+                    self._pending = None
+                    try:
+                        fut_loop = pending_fut.get_loop()
+                        if fut_loop.is_running():
+                            fut_loop.call_soon_threadsafe(_safe_set_result, pending_fut, "__battle_finished__")
+                        else:
+                            _safe_set_result(pending_fut, "__battle_finished__")
+                    except RuntimeError:
+                        POKE_LOOP.call_soon_threadsafe(_safe_set_result, pending_fut, "__battle_finished__")
+
             won = bool(battle.won)
             opp_name = battle.opponent_username or "Đối thủ"
             alive = [m.species for m in battle.team.values() if not m.fainted]

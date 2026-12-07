@@ -309,6 +309,86 @@ def test_remote_colab_forwards_output_schema_and_surfaces_timeout() -> None:
     print("[OK] test_remote_colab_forwards_output_schema_and_surfaces_timeout")
 
 
+def test_colab_server_disables_per_turn_schema_by_default() -> None:
+    import importlib
+    import types
+
+    saved_mods = {}
+    stub_names = ("fastapi", "pydantic", "uvicorn", "colab_ai_server")
+    for name in stub_names:
+        if name in sys.modules:
+            saved_mods[name] = sys.modules[name]
+
+    try:
+        if "fastapi" not in sys.modules:
+            fastapi_mod = types.ModuleType("fastapi")
+
+            class _FakeFastAPI:
+                def __init__(self, **kwargs):
+                    pass
+
+                def _noop_dec(self, *args, **kwargs):
+                    return lambda fn: fn
+
+                on_event = get = post = _noop_dec
+
+            fastapi_mod.FastAPI = _FakeFastAPI
+            sys.modules["fastapi"] = fastapi_mod
+        if "pydantic" not in sys.modules:
+            pydantic_mod = types.ModuleType("pydantic")
+
+            class _FakeBaseModel:
+                def __init__(self, **kwargs):
+                    for k, v in kwargs.items():
+                        setattr(self, k, v)
+
+            pydantic_mod.BaseModel = _FakeBaseModel
+            sys.modules["pydantic"] = pydantic_mod
+        if "uvicorn" not in sys.modules:
+            sys.modules["uvicorn"] = types.ModuleType("uvicorn")
+
+        colab_srv = importlib.import_module("colab_ai_server")
+        received_schemas = []
+
+        class _SpyClient:
+            def chat(self, messages, *, json_mode=True, enable_thinking=False, max_tokens=256, tier="fast", output_schema=None):
+                received_schemas.append(output_schema)
+                return LLMResult(text='{"action_id":"m1"}', model="spy", used_thinking=False, usage={})
+
+        colab_srv._client = _SpyClient()
+        colab_srv._load_error = None
+        colab_srv._loading = False
+        schema = build_decision_output_schema(["m1"], require_updated_plan=False)
+        req = colab_srv.ChatRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            json_mode=True,
+            enable_thinking=False,
+            max_tokens=256,
+            tier="fast",
+            output_schema=schema,
+        )
+
+        old_env = os.environ.pop("COLAB_USE_JSON_SCHEMA", None)
+        try:
+            colab_srv.chat(req)
+            os.environ["COLAB_USE_JSON_SCHEMA"] = "1"
+            colab_srv.chat(req)
+        finally:
+            if old_env is None:
+                os.environ.pop("COLAB_USE_JSON_SCHEMA", None)
+            else:
+                os.environ["COLAB_USE_JSON_SCHEMA"] = old_env
+
+        assert received_schemas == [None, schema]
+    finally:
+        for name in stub_names:
+            if name in saved_mods:
+                sys.modules[name] = saved_mods[name]
+            else:
+                sys.modules.pop(name, None)
+    print("[OK] test_colab_server_disables_per_turn_schema_by_default")
+
+
 if __name__ == "__main__":
     test_dynamic_schema_orders_fields_and_requires_plan_only_when_replanning()
     test_invalid_plan_does_not_discard_legal_action_or_clear_replan_trigger()
@@ -319,3 +399,4 @@ if __name__ == "__main__":
     test_vllm_uses_schema_sampling_controls_and_hard_timeout()
     test_timeout_skips_retries_and_avoids_lethal_switch_fallback()
     test_remote_colab_forwards_output_schema_and_surfaces_timeout()
+    test_colab_server_disables_per_turn_schema_by_default()
